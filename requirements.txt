@@ -1,0 +1,54 @@
+# SovAgent: Dependencies for Phase 1-5
+
+# Core orchestration & agents
+langchain==0.1.14
+langgraph==0.0.42
+mcp==0.1.0
+
+# Policy engine & configuration
+opa-python-client==1.0.0
+pydantic==2.5.3
+pyyaml==6.0.1
+
+# Semantic tagging & NLP
+presidio-analyzer==0.2.5
+presidio-anonymizer==0.2.5
+spacy==3.7.2
+transformers==4.36.2
+torch==2.1.2
+
+# Cryptography & provenance
+cryptography==41.0.7
+pycryptodome==3.19.0
+
+# Local LLM integration
+llama-cpp-python==0.2.33
+ollama==0.1.0
+
+# API & HTTP
+fastapi==0.109.0
+uvicorn==0.27.0
+httpx==0.25.2
+aiohttp==3.9.1
+
+# Data & storage
+sqlalchemy==2.0.23
+sqlite3-python==1.0.0
+
+# Testing & benchmarking
+pytest==7.4.3
+pytest-asyncio==0.23.2
+pytest-cov==4.1.0
+pandas==2.1.4
+numpy==1.26.3
+matplotlib==3.8.3
+
+# Development & linting
+black==23.12.1
+isort==5.13.2
+pylint==3.0.3
+mypy==1.7.1
+
+# Logging & observability
+python-json-logger==2.0.7
+structlog==24.1.0
