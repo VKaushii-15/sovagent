@@ -3,26 +3,33 @@
 A framework for deploying autonomous AI agents in regulated institutions without data sovereignty risks. SovAgent decouples stochastic LLM reasoning from deterministic policy-enforced execution, enabling adaptive re-planning and cryptographic compliance provenance.
 
 ## Project Status
-**Phase 1: Formalization & Design** (W1–W2)
+**Phase 1: Formalization & Design** (W1–W2) - COMPLETE
+**Phase 2: Pre-Execution Interception Proxy** (W3–W4) - COMPLETE
 
 ## Quick Links
 - [Architecture & Design](docs/ARCHITECTURE.md)
 - [Policy Schema & Formal Spec](docs/POLICY_SCHEMA.md)
 - [Core Components](sovagent/core/)
 - [SovBench Benchmark Suite](benchmarks/)
+- [Test Suite](tests/)
+- [API Documentation](docs/API.md)
 
 ## Five Core Epics
-1. **Formal Policy DSL** (YAML/Rego specification)
-2. **Pre-Execution Interception Proxy** (FastAPI middleware)
-3. **Adaptive Local Re-Planning** (Sanitization, task splitting, local SLM fallback)
-4. **Cryptographic Merkle Ledger** (Tamper-evident compliance receipts)
-5. **SovBench Evaluation** (100 enterprise tasks, sovereignty–utility Pareto frontier)
+1. **Formal Policy DSL** (YAML/Rego specification) - COMPLETE
+2. **Pre-Execution Interception Proxy** (FastAPI middleware) - COMPLETE
+   - Dual-surface interception (LLM prompts + MCP tool calls)
+   - Policy evaluation before model inference and tool execution
+   - Three verdict paths: permitted → execute, sanitized → route, blocked → reject
+   - 41/41 tests passing with full coverage
+3. **Adaptive Local Re-Planning** (Sanitization, task splitting, local SLM fallback) - PENDING
+4. **Cryptographic Merkle Ledger** (Tamper-evident compliance receipts) - PENDING
+5. **SovBench Evaluation** (100 enterprise tasks, sovereignty–utility Pareto frontier) - PENDING
 
 ## Key Innovation
 **Adaptive re-planning instead of binary "admit-or-crash" containment.** When a proposed agent action violates sovereignty policy, SovAgent automatically rewrites the execution path via sanitization, hybrid decomposition, or local fallback—completing tasks safely without human intervention.
 
 ## Repository Structure
-```
+```text
 sovagent/
 ├── core/
 │   ├── interceptor/      # Dual-surface egress interception (LLM + MCP/Tool)
@@ -47,16 +54,15 @@ sovagent/
 - **Semantic Tagging:** `Microsoft Presidio` + `spaCy` + `DeBERTa-v3-small`
 - **Provenance:** `cryptography` (Ed25519) + `hashlib` (SHA-256 Merkle)
 
-## Getting Started (Phase 1)
-1. Clone and set up the Python environment.
-2. Read `docs/ARCHITECTURE.md` for the dual-surface interception design.
-3. Review `docs/POLICY_SCHEMA.md` for formal policy semantics.
-4. Study `docs/CITATIONS.md` for verified references.
+## Getting Started (Phase 1-2)
+1. Clone and set up the Python environment
+2. Read `docs/ARCHITECTURE.md` for the dual-surface interception design
+3. Review `docs/POLICY_SCHEMA.md` for formal policy semantics
+4. Study `docs/CITATIONS.md` for verified references
+5. Run the test suite to verify implementation
 
 ## SDG Alignment
-- **SDG 9 (Industry, Innovation & Infrastructure):** Breaks dependency on foreign cloud AI monopolies.
-- **SDG 16 (Peace, Justice & Strong Institutions):** Deterministic governance + cryptographic accountability.
+- **SDG 9 (Industry, Innovation & Infrastructure):** Breaks dependency on foreign cloud AI monopolies
+- **SDG 16 (Peace, Justice & Strong Institutions):** Deterministic governance + cryptographic accountability
 
----
-
-*SovAgent: The model proposes; the sovereign runtime decides.*
+*---\n*SovAgent: The model proposes; the sovereign runtime decides.*
