@@ -84,3 +84,20 @@ predicate_matches(rule) if {
 	some pattern in rule.tools
 	glob.match(pattern, null, input.tool_name)
 }
+
+predicate_matches(rule) if {
+	rule.predicate == "model_not_authorized"
+	is_string(input.target_model)
+	not model_allowed(rule)
+}
+
+model_allowed(rule) if {
+	some pattern in rule.allowed_models
+	glob.match(pattern, null, input.target_model)
+}
+
+predicate_matches(rule) if {
+	rule.predicate == "out_of_jurisdiction"
+	is_string(input.target_region)
+	not input.target_region in rule.allowed_regions
+}

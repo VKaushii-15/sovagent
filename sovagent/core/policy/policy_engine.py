@@ -45,6 +45,10 @@ from sovagent.core.sanitizer.sensitivity_classifier import RuleBasedClassifier, 
 
 logger = logging.getLogger(__name__)
 
+# target_region of a model running on our own machines. Model and jurisdiction
+# rules are about sending data outside, so they never match it.
+LOCAL_REGION = "LOCAL"
+
 # Argument keys whose string values are treated as paths for path_restricted.
 _PATH_KEY_HINTS = ("path", "file", "dir")
 
@@ -121,6 +125,9 @@ class PolicyContext:
         resource_type: Type of resource being accessed
         resource_path: Path to the resource (for files, APIs, etc.)
         data_classification: Classification of data involved
+        target_model: Model the content is about to be sent to, if known
+        target_region: Where that model runs, e.g. "US"; LOCAL_REGION for
+            a local model
         metadata: Additional context-specific data. For tool calls the engine
             reads "tool_name" and "args" from here.
     """
@@ -130,6 +137,15 @@ class PolicyContext:
     resource_path: Optional[str] = None
     data_classification: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    target_model: Optional[str] = None
+    target_region: Optional[str] = None
+
+    def external_target(self) -> Tuple[Optional[str], Optional[str]]:
+        """(model, region) normalized for rule matching; (None, None) if local."""
+        region = self.target_region.upper() if self.target_region else None
+        if region == LOCAL_REGION:
+            return None, None
+        return (self.target_model.lower() if self.target_model else None), region
 
 
 @dataclass
@@ -497,6 +513,12 @@ class PolicyEngine:
             return any(self._path_matches(p, pat) for p in paths for pat in rule["restricted_paths"])
         if predicate == "role_not_allowed":
             return context.user_role in rule["forbidden_roles"]
+        if predicate == "model_not_authorized":
+            model, _ = context.external_target()
+            return bool(model) and not any(fnmatch.fnmatchcase(model, p) for p in rule["allowed_models"])
+        if predicate == "out_of_jurisdiction":
+            _, region = context.external_target()
+            return bool(region) and region not in rule["allowed_regions"]
         if predicate == "tool_restricted":
             return bool(tool_name) and any(fnmatch.fnmatchcase(tool_name, t) for t in rule["tools"])
         return False
@@ -515,8 +537,11 @@ class PolicyEngine:
         If OPA's answer doesn't carry our policy revision (it restarted, lost
         its data, or never had the Rego program), re-sync and retry once.
         """
+        model, region = context.external_target()
         payload = {
             "input": {
+                "target_model": model,
+                "target_region": region,
                 "content_type": content_type,
                 "tool_name": tool_name,
                 "paths": paths,
@@ -790,6 +815,7 @@ class PolicyEngine:
             "user_role": context.user_role,
             "resource_path": context.resource_path,
             "data_classification": context.data_classification,
+            "target": context.external_target(),
             "tool_name": context.metadata.get("tool_name"),
             "args": context.metadata.get("args"),
         }

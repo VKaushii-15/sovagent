@@ -293,3 +293,23 @@ def test_real_opa_without_rego_gets_it_uploaded():
         v = engine.evaluate("SSN 123-45-6789", PolicyContext())
         assert v.verdict_type == VerdictType.SANITIZED
         assert v.sanitized_prompt == "SSN [SSN_REDACTED]"
+
+
+TARGET_POLICY = {"name": "targets", "rules": [
+    {"id": "mod", "predicate": "model_not_authorized", "allowed_models": ["openai/gpt-oss-*", "a/b-?"]},
+    {"id": "res", "predicate": "out_of_jurisdiction", "allowed_regions": ["IN", "APAC"]},
+]}
+
+
+@pytest.mark.parametrize("model,region", [
+    ("openai/gpt-oss-120b", "IN"), ("openai/gpt-oss-120b", "US"), ("qwen/qwen3", "apac"),
+    ("qwen/qwen3", "US"), ("llama3.2", "LOCAL"), (None, None),
+])
+def test_opa_matches_builtin_for_target_rules(opa_url, model, region):
+    local, remote = PolicyEngine(), PolicyEngine(opa_url=opa_url)
+    assert local.load_policy("targets", TARGET_POLICY)
+    assert remote.load_policy("targets", TARGET_POLICY)
+    ctx = PolicyContext(target_model=model, target_region=region)
+    a, b = local.evaluate("hi", ctx), remote.evaluate("hi", ctx)
+    assert (a.verdict_type, sorted(a.metadata["rules_matched"])) == (
+        b.verdict_type, sorted(b.metadata["rules_matched"]))

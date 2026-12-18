@@ -35,6 +35,8 @@ Predicate = Literal[
     "path_restricted",         # a resource/argument path matches restricted_paths
     "role_not_allowed",        # context.user_role is in forbidden_roles
     "tool_restricted",         # tool name matches one of tools (tool calls only)
+    "model_not_authorized",    # external target model not in allowed_models
+    "out_of_jurisdiction",     # external target region not in allowed_regions
 ]
 Action = Literal["block", "sanitize", "local_fallback"]
 ContentType = Literal["prompt", "tool_call"]
@@ -79,6 +81,8 @@ class PolicyRule(BaseModel):
     restricted_paths: List[str] = Field(default_factory=list)
     forbidden_roles: List[str] = Field(default_factory=list)
     tools: List[str] = Field(default_factory=list)
+    allowed_models: List[str] = Field(default_factory=list)   # '*' wildcards allowed
+    allowed_regions: List[str] = Field(default_factory=list)  # e.g. ["IN", "APAC"]
 
     # Legacy flag from the Phase 2 rule format: classification rules fall back
     # to the local model unless this is false. Only used when action is unset.
@@ -92,13 +96,17 @@ class PolicyRule(BaseModel):
             "path_restricted": "restricted_paths",
             "role_not_allowed": "forbidden_roles",
             "tool_restricted": "tools",
+            "model_not_authorized": "allowed_models",
+            "out_of_jurisdiction": "allowed_regions",
         }
         param = required.get(self.predicate)
         if param and not getattr(self, param):
             raise ValueError(f"rule '{self.id}': predicate {self.predicate} needs a non-empty '{param}'")
 
         if self.action is None:
-            if self.predicate == "classification_above" and self.fallback_to_local:
+            if self.predicate in ("model_not_authorized", "out_of_jurisdiction") or (
+                self.predicate == "classification_above" and self.fallback_to_local
+            ):
                 self.action = "local_fallback"
             else:
                 self.action = "block"
@@ -116,6 +124,9 @@ class PolicyRule(BaseModel):
                 )
         elif self.transform is not None:
             raise ValueError(f"rule '{self.id}': 'transform' only works with action sanitize")
+
+        self.allowed_models = [m.lower() for m in self.allowed_models]
+        self.allowed_regions = [r.upper() for r in self.allowed_regions]
 
         # Paths are matched case-insensitively with '/' separators, so store
         # the patterns that way (the engine normalizes paths the same way).

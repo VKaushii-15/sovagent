@@ -27,6 +27,7 @@ A framework for deploying autonomous AI agents in regulated institutions without
 3. **Adaptive Local Re-Planning** (Sanitization, task splitting, local SLM fallback) - IN PROGRESS
    - Step 1 done: Presidio name/place detection, checksum-validated IDs (cards, Aadhaar, PAN), rule-based domain-secret detection
    - Step 2 done: reversible masking (mask/redact transforms, per-user session vault, `/v1/rehydrate`)
+   - Step 3 done: Groq and Ollama executors, re-planner (cloud → mask → split → local → block), model and jurisdiction rules
 4. **Cryptographic Merkle Ledger** (Tamper-evident compliance receipts) - PENDING
 5. **SovBench Evaluation** (100 enterprise tasks, sovereignty–utility Pareto frontier) - PENDING
 

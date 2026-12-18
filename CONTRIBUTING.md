@@ -94,7 +94,7 @@ Copy `config/api_keys.example.yaml` to `config/api_keys.yaml` (git-ignored) and
 put your entries there. For quick local testing you can skip keys with
 `SOVAGENT_DEV_MODE=1`, which trusts whatever role the request claims.
 
-### Phase 3+ setup (not needed yet)
+### Phase 3+ setup
 
 ```bash
 pip install -r requirements-phase3.txt
@@ -105,7 +105,7 @@ Local LLM via Ollama: install from https://ollama.com (Windows/macOS/Linux
 installers; `brew install ollama` also works on macOS), then:
 
 ```bash
-ollama pull llama3.1:8b   # the Ollama app/service serves it on localhost:11434
+ollama pull llama3.2      # the Ollama app/service serves it on localhost:11434
 ```
 
 ---
@@ -189,8 +189,47 @@ curl http://localhost:8000/health   # shows the detector, entity types and class
 
 Opt-in tests for the zero-shot model: `SOVAGENT_RUN_MODEL_TESTS=1 python -m pytest -k RealZeroShot`.
 
-Still to come: reversible masking with a local vault (step 2), the re-planner with local
-(Ollama) and cloud (Groq) models (step 3), LangGraph/MCP integration (step 4).
+Still to come: the LangGraph loop, MCP proxy, `/v1/run` and demo scenarios (step 4).
+
+#### Reversible masking (step 2)
+
+A `sanitize` rule picks what happens to a value with `transform`:
+
+- `mask` (default): `[EMAIL_1]`; the real value can be restored.
+- `redact`: `[SSN_REDACTED]`; the value is not kept. `redact` wins if two rules cover a type.
+
+`policies/default.yaml` redacts Aadhaar, SSN and card numbers and masks the rest.
+New transforms can be added with `register_transform()` (`sanitizer/transforms.py`).
+
+When something is masked, the API response includes a `session_id`:
+
+1. Send it with later requests of the same task to keep the same placeholders.
+2. `POST /v1/rehydrate` with `{"session_id": ..., "content": ...}` puts real values back into a model's answer.
+3. `DELETE /v1/sessions/{session_id}` discards them.
+
+Sessions are held in memory, work only for the user who created them, and expire after
+`SOVAGENT_SESSION_TTL_S` seconds (default 3600) without use. Each server process has its
+own, so run one worker (or route a session to the same one).
+
+#### Executors and re-planner (step 3)
+
+`Replanner(engine, OllamaExecutor(), GroqExecutor()).run(prompt, PolicyContext(...))` tries, in order:
+send to cloud → mask and send → split a numbered list so only sensitive tasks stay local → local model → block.
+Data never moves from the local plan back to the cloud. A `block` rule is final.
+
+| Setting | Default |
+|---|---|
+| `GROQ_API_KEY` | none (each developer uses their own; never commit it) |
+| `SOVAGENT_CLOUD_MODEL` / `SOVAGENT_CLOUD_REGION` | `openai/gpt-oss-120b` / `US` |
+| `SOVAGENT_LOCAL_MODEL` / `SOVAGENT_OLLAMA_URL` | `llama3.2` / `http://localhost:11434` |
+
+Run `ollama pull llama3.2` once. New rule predicates: `model_not_authorized` (`allowed_models`)
+and `out_of_jurisdiction` (`allowed_regions`); both ignore the local model and default to
+`local_fallback`.
+
+Splitting only happens for numbered lists whose tasks don't refer to each other; the check for
+that is a simple word match, so a hidden dependency can give a weaker answer (it does not send
+anything extra to the cloud).
 
 ### Phase 4: Provenance Ledger
 
@@ -215,27 +254,6 @@ pytest tests/test_sanitizer.py -v
 ```
 
 ---
-
-### Reversible masking (step 2)
-
-A `sanitize` rule picks what happens to a value with `transform`:
-
-- `mask` (default): `[EMAIL_1]`; the real value can be restored.
-- `redact`: `[SSN_REDACTED]`; the value is not kept. `redact` wins if two rules cover a type.
-
-`policies/default.yaml` redacts Aadhaar, SSN and card numbers and masks the rest.
-New transforms can be added with `register_transform()` (`sanitizer/transforms.py`).
-
-When something is masked, the API response includes a `session_id`:
-
-1. Send it with later requests of the same task to keep the same placeholders.
-2. `POST /v1/rehydrate` with `{"session_id": ..., "content": ...}` puts real values back into a model's answer.
-3. `DELETE /v1/sessions/{session_id}` discards them.
-
-Sessions are held in memory, work only for the user who created them, and expire after
-`SOVAGENT_SESSION_TTL_S` seconds (default 3600) without use. Each server process has its
-own, so run one worker (or route a session to the same one).
-
 
 ## Code Structure
 

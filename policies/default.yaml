@@ -59,3 +59,13 @@ rules:
     # "Project X" / "Operation X" / "codename X" are caught without listing them.
     project_names: []
     action: local_fallback
+
+  # Optional: restrict which external models and regions may receive anything.
+  # Both fall back to the local model by default. Groq runs in the US, so the
+  # region rule below would keep every request local.
+  # - id: approved-models
+  #   predicate: model_not_authorized
+  #   allowed_models: ["openai/gpt-oss-*"]
+  # - id: data-residency
+  #   predicate: out_of_jurisdiction
+  #   allowed_regions: ["IN", "APAC"]
