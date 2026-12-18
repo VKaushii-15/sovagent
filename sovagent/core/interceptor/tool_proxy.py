@@ -82,7 +82,8 @@ class ToolProxy:
         self,
         tool_name: str,
         args: Dict[str, Any],
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """
         Intercept and evaluate a tool call.
@@ -130,7 +131,8 @@ class ToolProxy:
                     self._policy_engine.evaluate,
                     content,
                     context,
-                    "tool_call"
+                    "tool_call",
+                    *([masking_session] if masking_session is not None else []),
                 ),
                 timeout=self.config.timeout_ms / 1000.0
             )

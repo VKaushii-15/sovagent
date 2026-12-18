@@ -40,6 +40,7 @@ from sovagent.core.policy.schema import (
 from sovagent.core.sanitizer.entities import Entity
 from sovagent.core.sanitizer.entity_detector import EntityDetector, RegexDetector
 from sovagent.core.sanitizer.pseudonymizer import MaskingSession
+from sovagent.core.sanitizer.transforms import DEFAULT_TRANSFORM, stricter
 from sovagent.core.sanitizer.sensitivity_classifier import RuleBasedClassifier, SensitivityClassifier
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ class _Match:
     predicate: str
     action: str
     pii_types: List[str] = field(default_factory=list)
+    transform: Optional[str] = None
 
 
 @dataclass
@@ -325,7 +327,8 @@ class PolicyEngine:
         self,
         content: str,
         context: PolicyContext,
-        content_type: str = "prompt"
+        content_type: str = "prompt",
+        masking_session: Optional[MaskingSession] = None,
     ) -> PolicyVerdict:
         """
         Evaluate content against all loaded policies.
@@ -337,13 +340,17 @@ class PolicyEngine:
                 context.metadata["tool_name"] and ["args"] are used for
                 tool/path rules, detection, and to produce sanitized args.
             content_type: "prompt" or "tool_call"
+            masking_session: Reuse this session's placeholders when
+                sanitizing (e.g. across the steps of one task)
 
         Returns:
             PolicyVerdict with the evaluation result
         """
         cache_key = self._get_cache_key(content, context, content_type)
         cached = self._get_cached_verdict(cache_key)
-        if cached is not None:
+        # A sanitized verdict depends on the session's numbering, so it is
+        # never shared with (or taken from) a caller-supplied session.
+        if cached is not None and not (masking_session is not None and cached.verdict_type == VerdictType.SANITIZED):
             return cached
 
         tool_name = context.metadata.get("tool_name") if content_type == "tool_call" else None
@@ -376,20 +383,22 @@ class PolicyEngine:
         else:
             matches = self._match_rules_local(context, content_type, tool_name, paths, analysis)
 
-        verdict = self._resolve(matches, content, args, content_type, analysis)
-        self._cache_verdict(cache_key, verdict)
+        verdict = self._resolve(matches, content, args, content_type, analysis, masking_session)
+        if not (masking_session is not None and verdict.verdict_type == VerdictType.SANITIZED):
+            self._cache_verdict(cache_key, verdict)
         return verdict
 
     def evaluate_tool_call(
         self,
         tool_name: str,
         args: Dict[str, Any],
-        context: PolicyContext
+        context: PolicyContext,
+        masking_session: Optional[MaskingSession] = None,
     ) -> PolicyVerdict:
         """Evaluate a tool call (name and arguments) against all loaded policies."""
         content = json.dumps({"tool": tool_name, "args": args}, sort_keys=True, default=str)
         ctx = replace(context, metadata={**context.metadata, "tool_name": tool_name, "args": args})
-        return self.evaluate(content, ctx, content_type="tool_call")
+        return self.evaluate(content, ctx, content_type="tool_call", masking_session=masking_session)
 
     # ------------------------------------------------------------------
     # Detection
@@ -461,6 +470,7 @@ class PolicyEngine:
                         predicate=rule["predicate"],
                         action=rule["action"],
                         pii_types=list(rule["pii_types"]),
+                        transform=rule["transform"],
                     ))
         return matches
 
@@ -542,9 +552,17 @@ class PolicyEngine:
                 predicate=m["predicate"],
                 action=m["action"],
                 pii_types=list(m.get("pii_types") or []),
+                # Looked up locally: the rules are ours, OPA only says which matched.
+                transform=self._transform_of(m["policy_id"], m["rule_id"]),
             )
             for m in body["result"]["triggered"]
         ]
+
+    def _transform_of(self, policy_id: str, rule_id: str) -> Optional[str]:
+        for rule in self._policies[policy_id]["rules"]:
+            if rule["id"] == rule_id:
+                return rule["transform"]
+        raise KeyError(f"OPA matched unknown rule {policy_id}/{rule_id}")
 
     def _query_opa(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         resp = self._http.post(f"{self._opa_url}/v1/data/{OPA_DECISION_PATH}", json=payload)
@@ -592,6 +610,7 @@ class PolicyEngine:
         args: Optional[Dict[str, Any]],
         content_type: str,
         analysis: _Analysis,
+        masking_session: Optional[MaskingSession] = None,
     ) -> PolicyVerdict:
         """Pick the strictest action among matched rules and build the verdict."""
         if not matches:
@@ -629,9 +648,15 @@ class PolicyEngine:
                 metadata=meta,
             )
 
-        # Sanitize: mask every entity type named by any matched sanitize rule.
-        mask_types = {t for m in matches if m.action == "sanitize" for t in m.pii_types}
-        session = MaskingSession()
+        # Sanitize every entity type named by any matched sanitize rule; if two
+        # rules cover a type, the stricter transform (redact) wins.
+        mask_types: Dict[str, str] = {}
+        for m in matches:
+            if m.action == "sanitize":
+                for t in m.pii_types:
+                    transform = m.transform or DEFAULT_TRANSFORM
+                    mask_types[t] = stricter(mask_types.get(t, transform), transform)
+        session = masking_session if masking_session is not None else MaskingSession()
         sanitized_prompt: Optional[str] = None
         sanitized_args: Optional[Dict[str, Any]] = None
         replaced = 0
@@ -648,6 +673,8 @@ class PolicyEngine:
                     metadata=meta,
                 )
             replacements: Dict[LeafPath, str] = {}
+            for _, text in _string_leaves(args):
+                session.reserve(text)  # all of them, before any placeholder is assigned
             for path, text in _string_leaves(args):
                 ents = analysis.entities.get(("args",) + path, [])
                 masked, n = session.mask(text, ents, mask_types)
@@ -668,7 +695,17 @@ class PolicyEngine:
                 metadata=meta,
             )
 
-        meta["redactions"] = session.counts
+        # Distinct values replaced in this request, per type (no real values).
+        found: Dict[str, Set[str]] = {}
+        texts = (
+            {("args",) + p: s for p, s in _string_leaves(args)}
+            if content_type == "tool_call" and isinstance(args, dict) else {(): content}
+        )
+        for path, text in texts.items():
+            for e in analysis.entities.get(path, []):
+                if e.type in mask_types:
+                    found.setdefault(e.type, set()).add(text[e.start:e.end])
+        meta["redactions"] = {t: len(v) for t, v in sorted(found.items())}
         return PolicyVerdict(
             allowed=True,
             reason=f"Sanitized {replaced} item(s) per rule {top.rule_id}",

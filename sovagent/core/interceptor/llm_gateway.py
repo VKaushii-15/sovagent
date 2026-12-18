@@ -77,7 +77,8 @@ class LLMGateway:
     async def intercept_prompt(
         self,
         prompt: str,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> Tuple[str, str]:
         """
         Intercept and evaluate a prompt.
@@ -115,7 +116,8 @@ class LLMGateway:
                     self._policy_engine.evaluate,
                     prompt,
                     context,
-                    "prompt"
+                    "prompt",
+                    *([masking_session] if masking_session is not None else []),
                 ),
                 timeout=self.config.timeout_ms / 1000.0
             )

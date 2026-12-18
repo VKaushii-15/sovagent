@@ -55,7 +55,7 @@ class TestDefaultPolicyBehaviour:
     def test_pii_prompt_sanitized(self, engine):
         v = engine.evaluate("Email jane@corp.com about SSN 123-45-6789", PolicyContext())
         assert v.verdict_type == VerdictType.SANITIZED
-        assert v.sanitized_prompt == "Email [EMAIL_1] about SSN [SSN_1]"
+        assert v.sanitized_prompt == "Email [EMAIL_1] about SSN [SSN_REDACTED]"
 
     def test_restricted_goes_local(self, engine):
         v = engine.evaluate("x", PolicyContext(data_classification="RESTRICTED"))

@@ -19,6 +19,8 @@ from sovagent.core.sanitizer.sensitivity_classifier import (
     ZeroShotClassifier,
     build_classifier,
 )
+from sovagent.core.sanitizer.transforms import TRANSFORMS, register_transform
+from sovagent.core.sanitizer.vault import MaskingVault, SessionNotFound
 
 __all__ = [
     "ENTITY_TYPES",
@@ -35,5 +37,9 @@ __all__ = [
     "RuleBasedClassifier",
     "ZeroShotClassifier",
     "CompositeClassifier",
+    "TRANSFORMS",
+    "register_transform",
+    "MaskingVault",
+    "SessionNotFound",
     "build_classifier",
 ]

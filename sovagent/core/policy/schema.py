@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from sovagent.core.sanitizer.transforms import DEFAULT_TRANSFORM, TRANSFORMS
+
 Classification = Literal["PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED"]
 PiiType = Literal[
     "CREDIT_CARD", "AADHAAR", "PAN", "SSN", "EMAIL", "IP_ADDRESS", "PHONE",
@@ -59,6 +61,10 @@ class PolicyRule(BaseModel):
     action: Optional[Action] = None
     applies_to: List[ContentType] = Field(default_factory=lambda: ["prompt", "tool_call"])
     applicable_roles: List[str] = Field(default_factory=list)
+
+    # How a sanitize rule rewrites a value: "mask" (restorable, the default)
+    # or "redact" (removed for good). See sanitizer/transforms.py.
+    transform: Optional[str] = None
 
     # Predicate parameters
     pii_types: List[PiiType] = Field(default_factory=list)
@@ -101,6 +107,15 @@ class PolicyRule(BaseModel):
             raise ValueError(
                 f"rule '{self.id}': action 'sanitize' only works with predicate contains_pii"
             )
+
+        if self.action == "sanitize":
+            self.transform = self.transform or DEFAULT_TRANSFORM
+            if self.transform not in TRANSFORMS:
+                raise ValueError(
+                    f"rule '{self.id}': unknown transform {self.transform!r} (have {sorted(TRANSFORMS)})"
+                )
+        elif self.transform is not None:
+            raise ValueError(f"rule '{self.id}': 'transform' only works with action sanitize")
 
         # Paths are matched case-insensitively with '/' separators, so store
         # the patterns that way (the engine normalizes paths the same way).

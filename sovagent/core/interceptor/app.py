@@ -10,6 +10,10 @@ Every endpoint except /health needs an API key, sent as
 role and minimum data classification come from the key (see auth.py); the
 request body can't override them.
 
+When something is masked, the response includes a session_id. Send it with
+later requests to keep the same placeholders, and to /v1/rehydrate to put the
+real values back. A session only works for the user who created it.
+
 Environment variables:
     SOVAGENT_POLICY_PATH    Policy YAML file(s) or directory(ies), comma-separated
                             (default: policies). E.g. policies,policies/extended
@@ -18,6 +22,7 @@ Environment variables:
     SOVAGENT_CLASSIFIER     rules (default), rules+model (adds the zero-shot model
                             as an extra legal-clause check; slow on CPU), or off
     SOVAGENT_CLASSIFIER_MODEL  Hugging Face zero-shot model for rules+model
+    SOVAGENT_SESSION_TTL_S  Seconds an unused masking session is kept (default 3600)
     SOVAGENT_API_KEYS_PATH  API keys file (default: config/api_keys.yaml)
     SOVAGENT_DEV_MODE       Set to 1 to run without a keys file. Requests are
                             then trusted as sent, including user_role: for
@@ -30,7 +35,7 @@ import logging
 import os
 from typing import Any, Dict, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from sovagent.core.interceptor.auth import (
@@ -44,7 +49,13 @@ from sovagent.core.interceptor.router import ExecutionTarget, RouteDecision, Rou
 from sovagent.core.interceptor.tool_proxy import ToolProxy, ToolProxyConfig
 from sovagent.core.policy.policy_engine import PolicyEngine
 from sovagent.core.policy.schema import CLASSIFICATION_LEVELS
-from sovagent.core.sanitizer import build_classifier, build_detector
+from sovagent.core.sanitizer import (
+    MaskingSession,
+    MaskingVault,
+    SessionNotFound,
+    build_classifier,
+    build_detector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +66,19 @@ DEFAULT_API_KEYS_PATH = "config/api_keys.yaml"
 class PromptRequest(BaseModel):
     prompt: str
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    session_id: Optional[str] = None
 
 
 class ToolCallRequest(BaseModel):
     tool_name: str
     args: Dict[str, Any] = Field(default_factory=dict)
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    session_id: Optional[str] = None
+
+
+class RehydrateRequest(BaseModel):
+    session_id: str
+    content: Any  # a string, or any JSON containing placeholders
 
 
 class RoutePromptRequest(PromptRequest):
@@ -98,6 +116,7 @@ def create_app(
     api_keys: Optional[Dict[str, Identity]] = None,
     api_keys_path: Optional[str] = None,
     dev_mode: Optional[bool] = None,
+    vault: Optional[MaskingVault] = None,
 ) -> FastAPI:
     """
     Build the FastAPI app.
@@ -175,6 +194,31 @@ def create_app(
     gateway = LLMGateway(policy_engine, gateway_config)
     proxy = ToolProxy(policy_engine, proxy_config)
     router = Router(policy_engine)
+    if vault is None:
+        vault = MaskingVault(ttl_seconds=float(os.environ.get("SOVAGENT_SESSION_TTL_S", "3600")))
+
+    def owner_of(identity: Optional[Identity]) -> str:
+        return identity.user_id if identity else "dev_mode"
+
+    def open_session(identity: Optional[Identity], session_id: Optional[str]) -> MaskingSession:
+        if session_id is None:
+            return MaskingSession()  # stored only if something gets masked
+        try:
+            return vault.get(session_id, owner_of(identity))
+        except SessionNotFound:
+            raise HTTPException(status_code=404, detail="Unknown or expired session")
+
+    def with_session(
+        response: Dict[str, Any],
+        identity: Optional[Identity],
+        session_id: Optional[str],
+        session: MaskingSession,
+    ) -> Dict[str, Any]:
+        if session_id is None and session.mapping:
+            session_id = vault.add(owner_of(identity), session)
+        if session_id is not None:
+            response["session_id"] = session_id
+        return response
 
     app = FastAPI(
         title="SovAgent Interception Layer",
@@ -197,20 +241,22 @@ def create_app(
         req: PromptRequest, identity: Optional[Identity] = Depends(identify)
     ) -> Dict[str, Any]:
         """Check a prompt before it is sent to an LLM."""
+        session = open_session(identity, req.session_id)
         verdict, prompt = await gateway.intercept_prompt(
-            req.prompt, caller_metadata(identity, req.metadata)
+            req.prompt, caller_metadata(identity, req.metadata), session
         )
-        return {"verdict": verdict, "prompt": prompt}
+        return with_session({"verdict": verdict, "prompt": prompt}, identity, req.session_id, session)
 
     @app.post("/v1/intercept/tool")
     async def intercept_tool(
         req: ToolCallRequest, identity: Optional[Identity] = Depends(identify)
     ) -> Dict[str, Any]:
         """Check a tool call (name and arguments) before it runs."""
+        session = open_session(identity, req.session_id)
         verdict, args = await proxy.intercept_tool_call(
-            req.tool_name, req.args, caller_metadata(identity, req.metadata)
+            req.tool_name, req.args, caller_metadata(identity, req.metadata), session
         )
-        return {"verdict": verdict, "args": args}
+        return with_session({"verdict": verdict, "args": args}, identity, req.session_id, session)
 
     @app.post("/v1/route/prompt")
     async def route_prompt(
@@ -218,23 +264,43 @@ def create_app(
     ) -> Dict[str, Any]:
         """Decide where a prompt should run: cloud LLM, local model, or nowhere."""
         primary = ExecutionTarget.LOCAL_SLM if req.prefer_local else ExecutionTarget.CLOUD_LLM
+        session = open_session(identity, req.session_id)
         decision = router.route_with_fallback(
             req.prompt,
             caller_metadata(identity, req.metadata),
             primary,
             cloud_available=req.cloud_available,
+            masking_session=session,
         )
-        return _route_response(decision)
+        return with_session(_route_response(decision), identity, req.session_id, session)
 
     @app.post("/v1/route/tool")
     async def route_tool(
         req: ToolCallRequest, identity: Optional[Identity] = Depends(identify)
     ) -> Dict[str, Any]:
         """Decide where a tool call should go: executor, local model, or nowhere."""
+        session = open_session(identity, req.session_id)
         decision = await router.route_tool_call_async(
-            req.tool_name, req.args, caller_metadata(identity, req.metadata)
+            req.tool_name, req.args, caller_metadata(identity, req.metadata), session
         )
-        return _route_response(decision)
+        return with_session(_route_response(decision), identity, req.session_id, session)
+
+    @app.post("/v1/rehydrate")
+    def rehydrate(
+        req: RehydrateRequest, identity: Optional[Identity] = Depends(identify)
+    ) -> Dict[str, Any]:
+        """Put the real values back into a model's answer."""
+        session = open_session(identity, req.session_id)
+        return {"content": session.restore(req.content)}
+
+    @app.delete("/v1/sessions/{session_id}", status_code=204)
+    def forget_session(session_id: str, identity: Optional[Identity] = Depends(identify)) -> Response:
+        """Discard a session and the real values it holds."""
+        try:
+            vault.delete(session_id, owner_of(identity))
+        except SessionNotFound:
+            raise HTTPException(status_code=404, detail="Unknown or expired session")
+        return Response(status_code=204)
 
     @app.get("/metrics")
     def metrics(identity: Optional[Identity] = Depends(identify)) -> Dict[str, Any]:

@@ -49,13 +49,13 @@ class TestEndpoints:
 
     def test_intercept_prompt_sanitizes(self, client):
         r = client.post("/v1/intercept/prompt", json={"prompt": "SSN 123-45-6789"}, headers=auth(ADMIN_KEY))
-        assert r.json() == {"verdict": "sanitized", "prompt": "SSN [SSN_1]"}
+        assert r.json() == {"verdict": "sanitized", "prompt": "SSN [SSN_REDACTED]"}
 
     def test_intercept_tool_checks_args(self, client):
         r = client.post("/v1/intercept/tool", headers=auth(ADMIN_KEY), json={
             "tool_name": "send_email", "args": {"body": "card 4532-1234-5678-9014"}
         })
-        assert r.json() == {"verdict": "sanitized", "args": {"body": "card [CREDIT_CARD_1]"}}
+        assert r.json() == {"verdict": "sanitized", "args": {"body": "card [CREDIT_CARD_REDACTED]"}}
 
     def test_intercept_tool_blocks_secret_path(self, client):
         r = client.post("/v1/intercept/tool", headers=auth(ADMIN_KEY),

@@ -216,6 +216,27 @@ pytest tests/test_sanitizer.py -v
 
 ---
 
+### Reversible masking (step 2)
+
+A `sanitize` rule picks what happens to a value with `transform`:
+
+- `mask` (default): `[EMAIL_1]`; the real value can be restored.
+- `redact`: `[SSN_REDACTED]`; the value is not kept. `redact` wins if two rules cover a type.
+
+`policies/default.yaml` redacts Aadhaar, SSN and card numbers and masks the rest.
+New transforms can be added with `register_transform()` (`sanitizer/transforms.py`).
+
+When something is masked, the API response includes a `session_id`:
+
+1. Send it with later requests of the same task to keep the same placeholders.
+2. `POST /v1/rehydrate` with `{"session_id": ..., "content": ...}` puts real values back into a model's answer.
+3. `DELETE /v1/sessions/{session_id}` discards them.
+
+Sessions are held in memory, work only for the user who created them, and expire after
+`SOVAGENT_SESSION_TTL_S` seconds (default 3600) without use. Each server process has its
+own, so run one worker (or route a session to the same one).
+
+
 ## Code Structure
 
 ```

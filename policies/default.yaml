@@ -17,11 +17,19 @@ version: "1.0"
 description: Starter policy for regulated deployments. Adjust before production use.
 
 rules:
-  - id: pii-sanitize
-    description: Mask personal identifiers before anything leaves the organisation.
+  - id: pii-redact
+    description: Remove high-risk identifiers for good before anything leaves the organisation.
     predicate: contains_pii
-    pii_types: [AADHAAR, PAN, SSN, CREDIT_CARD, EMAIL, PHONE, IP_ADDRESS]
+    pii_types: [AADHAAR, SSN, CREDIT_CARD]
     action: sanitize
+    transform: redact   # [SSN_REDACTED]; can't be restored
+
+  - id: pii-sanitize
+    description: Mask other personal identifiers; they can be restored locally in the answer.
+    predicate: contains_pii
+    pii_types: [PAN, EMAIL, PHONE, IP_ADDRESS]
+    action: sanitize
+    transform: mask     # [EMAIL_1]; restored by /v1/rehydrate
 
   - id: restricted-data-local
     description: CONFIDENTIAL and RESTRICTED data may only be processed by the local model.

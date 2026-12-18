@@ -96,7 +96,8 @@ class Router:
     def route_prompt(
         self,
         prompt: str,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> RouteDecision:
         """
         Route a prompt to appropriate target.
@@ -108,14 +109,15 @@ class Router:
         Returns:
             RouteDecision with target and reason
         """
-        decision = self._decide_prompt(prompt, metadata)
+        decision = self._decide_prompt(prompt, metadata, masking_session)
         self._record_route(decision)
         return decision
 
     def _decide_prompt(
         self,
         prompt: str,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> RouteDecision:
         """Evaluate a prompt and decide its route, without recording metrics."""
         metadata = metadata or {}
@@ -129,14 +131,16 @@ class Router:
             metadata=metadata
         )
 
-        verdict = self._policy_engine.evaluate(prompt, context, "prompt")
+        extra = {"masking_session": masking_session} if masking_session is not None else {}
+        verdict = self._policy_engine.evaluate(prompt, context, "prompt", **extra)
         return self._make_route_decision(verdict, {"prompt": prompt})
 
     def route_tool_call(
         self,
         tool_name: str,
         args: Dict[str, Any],
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> RouteDecision:
         """
         Route a tool call to appropriate target.
@@ -161,7 +165,8 @@ class Router:
         )
 
         # Evaluate against policy
-        verdict = self._policy_engine.evaluate_tool_call(tool_name, args, context)
+        extra = {"masking_session": masking_session} if masking_session is not None else {}
+        verdict = self._policy_engine.evaluate_tool_call(tool_name, args, context, **extra)
 
         # Make routing decision
         decision = self._make_route_decision(
@@ -175,23 +180,26 @@ class Router:
     async def route_prompt_async(
         self,
         prompt: str,
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> RouteDecision:
         """Async version of route_prompt."""
-        return await asyncio.to_thread(self.route_prompt, prompt, metadata)
+        return await asyncio.to_thread(self.route_prompt, prompt, metadata, masking_session)
 
     async def route_tool_call_async(
         self,
         tool_name: str,
         args: Dict[str, Any],
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        masking_session: Optional[Any] = None,
     ) -> RouteDecision:
         """Async version of route_tool_call."""
         return await asyncio.to_thread(
             self.route_tool_call,
             tool_name,
             args,
-            metadata
+            metadata,
+            masking_session
         )
 
     def route_with_fallback(
@@ -199,7 +207,8 @@ class Router:
         prompt: str,
         metadata: Optional[Dict[str, Any]],
         primary_target: ExecutionTarget,
-        cloud_available: Optional[bool] = None
+        cloud_available: Optional[bool] = None,
+        masking_session: Optional[Any] = None,
     ) -> RouteDecision:
         """
         Route a prompt, falling back to the local SLM when the cloud can't be used.
@@ -221,7 +230,7 @@ class Router:
             RouteDecision. reason is FALLBACK when the prompt was moved to
             the local model because the cloud was unavailable.
         """
-        decision = self._decide_prompt(prompt, metadata)
+        decision = self._decide_prompt(prompt, metadata, masking_session)
 
         if decision.target == ExecutionTarget.CLOUD_LLM:
             if primary_target == ExecutionTarget.LOCAL_SLM:

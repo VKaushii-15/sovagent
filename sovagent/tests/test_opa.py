@@ -292,4 +292,4 @@ def test_real_opa_without_rego_gets_it_uploaded():
         assert engine.load_policy_path(DEFAULT_POLICY) == ["default"]
         v = engine.evaluate("SSN 123-45-6789", PolicyContext())
         assert v.verdict_type == VerdictType.SANITIZED
-        assert v.sanitized_prompt == "SSN [SSN_1]"
+        assert v.sanitized_prompt == "SSN [SSN_REDACTED]"
