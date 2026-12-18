@@ -24,10 +24,11 @@ A framework for deploying autonomous AI agents in regulated institutions without
    - YAML policies validated with Pydantic; optional OPA/Rego evaluation
    - FastAPI server: `uvicorn sovagent.core.interceptor.app:create_app --factory` (API keys required; see CONTRIBUTING.md)
    - Caller identity from API keys, path normalization, bounded verdict cache, OPA restart recovery
-3. **Adaptive Local Re-Planning** (Sanitization, task splitting, local SLM fallback) - IN PROGRESS
+3. **Adaptive Local Re-Planning** (Sanitization, task splitting, local SLM fallback) ✅
    - Step 1 done: Presidio name/place detection, checksum-validated IDs (cards, Aadhaar, PAN), rule-based domain-secret detection
    - Step 2 done: reversible masking (mask/redact transforms, per-user session vault, `/v1/rehydrate`)
    - Step 3 done: Groq and Ollama executors, re-planner (cloud → mask → split → local → block), model and jurisdiction rules
+   - Step 4 done: LangGraph agent loop, MCP proxy, `/v1/run`, `examples/demo.py`
 4. **Cryptographic Merkle Ledger** (Tamper-evident compliance receipts) - PENDING
 5. **SovBench Evaluation** (100 enterprise tasks, sovereignty–utility Pareto frontier) - PENDING
 

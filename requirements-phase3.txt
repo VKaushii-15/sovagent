@@ -17,8 +17,8 @@
 
 # Agent orchestration and tool protocol (P3)
 langchain>=0.3
-langgraph>=0.2
-mcp>=1.0
+langgraph>=1.0
+mcp>=2.0
 
 # PII detection and sensitivity classification (P3)
 presidio-analyzer>=2.2

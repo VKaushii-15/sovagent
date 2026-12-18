@@ -1,9 +1,9 @@
-# SovAgent: what the current code (Phase 2) needs to run and be tested.
+# SovAgent: what the current code needs to run and be tested.
 # Works on Python 3.11+ on Windows, macOS and Linux.
 #
 #   pip install -r requirements.txt
 #
-# Phase 3+ packages (Presidio, spaCy, local LLM, ...) are in requirements-phase3.txt.
+# Optional heavy packages (Presidio, spaCy, zero-shot model, ...) are in requirements-phase3.txt.
 
 # API server
 fastapi>=0.110
@@ -15,6 +15,10 @@ pyyaml>=6.0.1
 
 # HTTP client (OPA, test client)
 httpx>=0.25
+
+# Agent loop and MCP proxy
+langgraph>=1.0
+mcp>=2.0
 
 # Testing
 pytest>=8.0

@@ -28,16 +28,22 @@ Environment variables:
                             then trusted as sent, including user_role: for
                             local development only.
     SOVAGENT_OPA_URL        Open Policy Agent server URL (optional)
+    SOVAGENT_DEMO_TOOLS     Set to 1 to give /v1/run the pretend demo tools
+    GROQ_API_KEY, SOVAGENT_CLOUD_MODEL, SOVAGENT_LOCAL_MODEL, ...
+                            models used by /v1/run (see core/executor/)
 """
 
 import importlib.util
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
+from sovagent.core.agent.demo_tools import demo_tools
+from sovagent.core.agent.tools import Tool
+from sovagent.core.executor import GroqExecutor, ModelExecutor, OllamaExecutor
 from sovagent.core.interceptor.auth import (
     Identity,
     authenticate,
@@ -47,7 +53,8 @@ from sovagent.core.interceptor.auth import (
 from sovagent.core.interceptor.llm_gateway import LLMGateway, GatewayConfig
 from sovagent.core.interceptor.router import ExecutionTarget, RouteDecision, Router
 from sovagent.core.interceptor.tool_proxy import ToolProxy, ToolProxyConfig
-from sovagent.core.policy.policy_engine import PolicyEngine
+from sovagent.core.policy.policy_engine import PolicyContext, PolicyEngine
+from sovagent.core.replanner import Replanner
 from sovagent.core.policy.schema import CLASSIFICATION_LEVELS
 from sovagent.core.sanitizer import (
     MaskingSession,
@@ -72,6 +79,12 @@ class PromptRequest(BaseModel):
 class ToolCallRequest(BaseModel):
     tool_name: str
     args: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    session_id: Optional[str] = None
+
+
+class RunRequest(BaseModel):
+    task: str
     metadata: Dict[str, Any] = Field(default_factory=dict)
     session_id: Optional[str] = None
 
@@ -117,6 +130,9 @@ def create_app(
     api_keys_path: Optional[str] = None,
     dev_mode: Optional[bool] = None,
     vault: Optional[MaskingVault] = None,
+    tools: Optional[List[Tool]] = None,
+    local_executor: Optional[ModelExecutor] = None,
+    cloud_executor: Optional[ModelExecutor] = None,
 ) -> FastAPI:
     """
     Build the FastAPI app.
@@ -220,6 +236,19 @@ def create_app(
             response["session_id"] = session_id
         return response
 
+    if tools is None:
+        tools = demo_tools() if _env_flag("SOVAGENT_DEMO_TOOLS") else []
+    try:
+        from sovagent.core.agent.loop import Agent
+    except ImportError:
+        agent = None
+        logger.warning("langgraph is not installed: /v1/run is unavailable")
+    else:
+        agent = Agent(
+            Replanner(policy_engine, local_executor or OllamaExecutor(), cloud_executor or GroqExecutor()),
+            tools,
+        )
+
     app = FastAPI(
         title="SovAgent Interception Layer",
         description="Checks LLM prompts and tool calls against sovereignty policy before they run.",
@@ -284,6 +313,24 @@ def create_app(
             req.tool_name, req.args, caller_metadata(identity, req.metadata), session
         )
         return with_session(_route_response(decision), identity, req.session_id, session)
+
+    @app.post("/v1/run")
+    def run_task(
+        req: RunRequest, identity: Optional[Identity] = Depends(identify)
+    ) -> Dict[str, Any]:
+        """Run a task with the agent: every model and tool call is policy-checked."""
+        if agent is None:
+            raise HTTPException(status_code=501, detail="langgraph is not installed")
+        meta = caller_metadata(identity, req.metadata)
+        context = PolicyContext(
+            user_id=meta.get("user_id"),
+            user_role=meta.get("user_role"),
+            data_classification=meta.get("data_classification"),
+        )
+        session = open_session(identity, req.session_id)
+        result = agent.run(req.task, context, session)
+        response = {"status": result.status, "answer": result.answer, "trace": result.trace}
+        return with_session(response, identity, req.session_id, session)
 
     @app.post("/v1/rehydrate")
     def rehydrate(

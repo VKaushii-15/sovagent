@@ -154,7 +154,7 @@ Endpoints: `GET /health` (no key needed), `POST /v1/intercept/prompt`, `POST /v1
 - **OPA**: every answer carries the policy revision; if OPA restarted and lost the policies the
   engine re-uploads them, and blocks if it still can't get a trustworthy answer.
 
-### Phase 3: Adaptive Re-Planning (in progress)
+### Phase 3: Adaptive Re-Planning
 
 **Step 1, sensitive-data detection** (`sovagent/core/sanitizer/`), done:
 
@@ -188,8 +188,6 @@ curl http://localhost:8000/health   # shows the detector, entity types and class
 | `SOVAGENT_CLASSIFIER_MODEL` | Zero-shot model for `rules+model`; default `MoritzLaurer/deberta-v3-base-zeroshot-v2.0` |
 
 Opt-in tests for the zero-shot model: `SOVAGENT_RUN_MODEL_TESTS=1 python -m pytest -k RealZeroShot`.
-
-Still to come: the LangGraph loop, MCP proxy, `/v1/run` and demo scenarios (step 4).
 
 #### Reversible masking (step 2)
 
@@ -230,6 +228,26 @@ and `out_of_jurisdiction` (`allowed_regions`); both ignore the local model and d
 Splitting only happens for numbered lists whose tasks don't refer to each other; the check for
 that is a simple word match, so a hidden dependency can give a weaker answer (it does not send
 anything extra to the cloud).
+
+#### Agent loop, MCP proxy and demos (step 4)
+
+```bash
+python examples/demo.py            # 5 scenarios on real models (GROQ_API_KEY + Ollama)
+python examples/demo.py --offline  # same flow with scripted models
+```
+
+- **Tools** are registered as `Tool(name, description, func, ...)`. External tools (the default)
+  receive masked arguments or are refused; `external=False` tools get real values, and only block
+  rules stop them. `output_classification` keeps the rest of a task local after a sensitive result.
+- **`POST /v1/run`** `{"task": ...}` runs the LangGraph agent. The response `trace` lists where each
+  model call ran and what happened to each tool call, without any values. No tools are registered
+  unless you pass them to `create_app(tools=...)` or set `SOVAGENT_DEMO_TOOLS=1`.
+- **MCP proxy** puts the same gate in front of any stdio MCP server, and masks tool results before
+  the client's model sees them:
+  `python -m sovagent.core.mcp_proxy --policy policies --internal read_file -- <server command>`
+
+Known limit: an external tool that needs a real value to work (an email service needs the address)
+gets the placeholder instead. There is no per-argument exception yet.
 
 ### Phase 4: Provenance Ledger
 
