@@ -45,10 +45,11 @@ class LLMGateway:
     LLM Gateway Interceptor.
 
     Intercepts prompts sent to the LLM and enforces policy before model inference.
-    Supports three outcomes:
+    Supports four outcomes:
     1. PERMITTED: Prompt is passed through unchanged
     2. SANITIZED: Prompt is transformed (sensitive data redacted)
-    3. BLOCKED: Prompt is rejected
+    3. REPLAN: Prompt may only run on the local model, never a cloud model
+    4. BLOCKED: Prompt is rejected
     """
 
     def __init__(self, policy_engine: PolicyEngine, config: Optional[GatewayConfig] = None):
@@ -66,6 +67,7 @@ class LLMGateway:
             "permitted": 0,
             "blocked": 0,
             "sanitized": 0,
+            "replan": 0,
             "avg_latency_ms": 0.0,
             "_latencies": []
         }
@@ -86,7 +88,8 @@ class LLMGateway:
 
         Returns:
             Tuple of (verdict_type, transformed_prompt)
-            verdict_type: "permitted", "blocked", or "sanitized"
+            verdict_type: "permitted", "sanitized", "replan" (local model
+                only) or "blocked"
             transformed_prompt: Original or sanitized prompt
         """
         if not self.config.enabled:
@@ -134,13 +137,13 @@ class LLMGateway:
 
         except asyncio.TimeoutError:
             logger.warning(f"Policy evaluation timeout (>{self.config.timeout_ms}ms)")
-            self._record_metric("blocked", time.time() - start_time)
+            self._record_metric("blocked", (time.time() - start_time) * 1000)
             return ("blocked", prompt)
 
         except Exception as e:
             logger.error(f"Unexpected error in LLM gateway: {e}")
             # Fail safe: block on error
-            self._record_metric("blocked", time.time() - start_time)
+            self._record_metric("blocked", (time.time() - start_time) * 1000)
             return ("blocked", prompt)
 
     def _process_verdict(
@@ -157,8 +160,15 @@ class LLMGateway:
         if not verdict.allowed:
             return ("blocked", original_prompt)
 
-        if verdict.requires_sanitization and verdict.sanitized_prompt:
-            return ("sanitized", verdict.sanitized_prompt)
+        # Local-only wins over sanitizing: the raw prompt never leaves.
+        if verdict.requires_local_fallback:
+            return ("replan", original_prompt)
+
+        if verdict.requires_sanitization:
+            if verdict.sanitized_prompt:
+                return ("sanitized", verdict.sanitized_prompt)
+            # Sanitization was required but no clean text exists: fail safe.
+            return ("blocked", original_prompt)
 
         return ("permitted", original_prompt)
 
@@ -166,12 +176,8 @@ class LLMGateway:
         """Record metrics for a prompt evaluation."""
         self._metrics["total_prompts"] += 1
 
-        if verdict_type == "permitted":
-            self._metrics["permitted"] += 1
-        elif verdict_type == "blocked":
-            self._metrics["blocked"] += 1
-        elif verdict_type == "sanitized":
-            self._metrics["sanitized"] += 1
+        if verdict_type in ("permitted", "blocked", "sanitized", "replan"):
+            self._metrics[verdict_type] += 1
 
         self._metrics["_latencies"].append(latency_ms)
 
@@ -196,6 +202,7 @@ class LLMGateway:
             "permitted": 0,
             "blocked": 0,
             "sanitized": 0,
+            "replan": 0,
             "avg_latency_ms": 0.0,
             "_latencies": []
         }

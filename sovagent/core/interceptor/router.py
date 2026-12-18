@@ -10,7 +10,7 @@ Based on policy verdicts, routes traffic to:
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Callable
 import asyncio
 import logging
 import time
@@ -55,11 +55,15 @@ class RouterConfig:
         local_slm_url: URL of the local SLM service
         enable_fallback: Enable fallback to local SLM on cloud failures
         max_retries: Maximum retry attempts for cloud calls
+        cloud_health_check: Optional callable returning True if the cloud
+            LLM is reachable; used by route_with_fallback when the caller
+            does not say whether the cloud is available
     """
     default_target: ExecutionTarget = ExecutionTarget.CLOUD_LLM
     local_slm_url: str = "http://localhost:11434"
     enable_fallback: bool = True
     max_retries: int = 3
+    cloud_health_check: Optional[Callable[[], bool]] = None
 
 
 class Router:
@@ -104,24 +108,29 @@ class Router:
         Returns:
             RouteDecision with target and reason
         """
+        decision = self._decide_prompt(prompt, metadata)
+        self._record_route(decision)
+        return decision
+
+    def _decide_prompt(
+        self,
+        prompt: str,
+        metadata: Optional[Dict[str, Any]] = None
+    ) -> RouteDecision:
+        """Evaluate a prompt and decide its route, without recording metrics."""
         metadata = metadata or {}
 
-        # Build context
         context = PolicyContext(
             user_id=metadata.get("user_id"),
             user_role=metadata.get("user_role"),
+            resource_type="llm_prompt",
+            resource_path=metadata.get("resource_path"),
             data_classification=metadata.get("data_classification"),
             metadata=metadata
         )
 
-        # Evaluate against policy
         verdict = self._policy_engine.evaluate(prompt, context, "prompt")
-
-        # Make routing decision
-        decision = self._make_route_decision(verdict, {"prompt": prompt})
-
-        self._record_route(decision)
-        return decision
+        return self._make_route_decision(verdict, {"prompt": prompt})
 
     def route_tool_call(
         self,
@@ -142,12 +151,12 @@ class Router:
         """
         metadata = metadata or {}
 
-        # Build context
         context = PolicyContext(
             user_id=metadata.get("user_id"),
             user_role=metadata.get("user_role"),
             resource_type="tool_call",
-            resource_path=tool_name,
+            resource_path=metadata.get("resource_path"),
+            data_classification=metadata.get("data_classification"),
             metadata=metadata
         )
 
@@ -189,27 +198,61 @@ class Router:
         self,
         prompt: str,
         metadata: Optional[Dict[str, Any]],
-        primary_target: ExecutionTarget
+        primary_target: ExecutionTarget,
+        cloud_available: Optional[bool] = None
     ) -> RouteDecision:
         """
-        Route with fallback capability.
+        Route a prompt, falling back to the local SLM when the cloud can't be used.
 
-        If primary target is cloud and fallback is enabled, can retry with local SLM.
+        Policy always comes first: a blocked prompt stays blocked and a
+        local-only prompt stays local. Fallback only ever moves a prompt from
+        the cloud to the local model, never the other way.
 
         Args:
             prompt: The prompt to route
             metadata: Additional metadata
-            primary_target: Initial target choice
+            primary_target: The caller's preferred target. LOCAL_SLM keeps
+                every allowed prompt on the local model.
+            cloud_available: Whether the cloud LLM can be reached. If None,
+                config.cloud_health_check is called; with no health check the
+                cloud is assumed to be available.
 
         Returns:
-            RouteDecision (may be different from primary if fallback is triggered)
+            RouteDecision. reason is FALLBACK when the prompt was moved to
+            the local model because the cloud was unavailable.
         """
-        if not self.config.enable_fallback or primary_target != ExecutionTarget.CLOUD_LLM:
-            return self.route_prompt(prompt, metadata)
+        decision = self._decide_prompt(prompt, metadata)
 
-        # For now, return the primary target
-        # In Phase 3, this would implement actual fallback logic
-        return self.route_prompt(prompt, metadata)
+        if decision.target == ExecutionTarget.CLOUD_LLM:
+            if primary_target == ExecutionTarget.LOCAL_SLM:
+                decision = self._local_decision(prompt, RouteReason.COMPLIANT, "caller requested local model")
+            elif self.config.enable_fallback and not self._cloud_is_available(cloud_available):
+                decision = self._local_decision(prompt, RouteReason.FALLBACK, "cloud LLM unavailable")
+
+        self._record_route(decision)
+        return decision
+
+    def _cloud_is_available(self, cloud_available: Optional[bool]) -> bool:
+        if cloud_available is not None:
+            return cloud_available
+        if self.config.cloud_health_check is None:
+            return True
+        try:
+            return bool(self.config.cloud_health_check())
+        except Exception as e:
+            logger.warning(f"Cloud health check failed: {e}")
+            return False
+
+    @staticmethod
+    def _local_decision(prompt: str, reason: RouteReason, why: str) -> RouteDecision:
+        # The local model runs on-premises, so it gets the original prompt
+        # rather than a sanitized copy.
+        return RouteDecision(
+            target=ExecutionTarget.LOCAL_SLM,
+            reason=reason,
+            transformed_payload={"prompt": prompt},
+            metadata={"reason": why}
+        )
 
     def _make_route_decision(
         self,
@@ -231,32 +274,42 @@ class Router:
                 metadata={"policy_id": verdict.policy_id, "reason": verdict.reason}
             )
 
-        # Sanitized - route to cloud with sanitized content
-        if verdict.requires_sanitization:
-            transformed = payload.copy()
-            if verdict.sanitized_prompt:
-                transformed["prompt"] = verdict.sanitized_prompt
-            if verdict.sanitized_args:
-                transformed["args"] = verdict.sanitized_args
+        is_tool_call = "tool_name" in payload
 
-            return RouteDecision(
-                target=ExecutionTarget.CLOUD_LLM,
-                reason=RouteReason.SANITIZED,
-                transformed_payload=transformed,
-                metadata={"sanitization_applied": True}
-            )
-
-        # Sensitive task - route to local SLM
+        # Sensitive task - route to local SLM. Checked before sanitization:
+        # when both apply, keeping the data on-premises is the safer choice.
+        # For a tool call this means the step is handed to the local model
+        # to re-plan (Phase 3).
         if verdict.requires_local_fallback:
             return RouteDecision(
                 target=ExecutionTarget.LOCAL_SLM,
                 reason=RouteReason.SENSITIVE_TASK,
                 transformed_payload=payload,
-                metadata={"reason": verdict.reason}
+                metadata={"reason": verdict.reason, "policy_id": verdict.policy_id}
+            )
+
+        # Sanitized - prompts go to the cloud LLM, tool calls to the executor,
+        # both with the sanitized content
+        if verdict.requires_sanitization:
+            transformed = payload.copy()
+            if is_tool_call:
+                if not verdict.sanitized_args:
+                    return self._blocked_unsanitizable(verdict, payload)
+                transformed["args"] = verdict.sanitized_args
+            else:
+                if not verdict.sanitized_prompt:
+                    return self._blocked_unsanitizable(verdict, payload)
+                transformed["prompt"] = verdict.sanitized_prompt
+
+            return RouteDecision(
+                target=ExecutionTarget.EXECUTOR if is_tool_call else ExecutionTarget.CLOUD_LLM,
+                reason=RouteReason.SANITIZED,
+                transformed_payload=transformed,
+                metadata={"sanitization_applied": True, **verdict.metadata}
             )
 
         # Tool calls go to executor
-        if "tool_name" in payload:
+        if is_tool_call:
             return RouteDecision(
                 target=ExecutionTarget.EXECUTOR,
                 reason=RouteReason.COMPLIANT,
@@ -270,6 +323,16 @@ class Router:
             reason=RouteReason.COMPLIANT,
             transformed_payload=payload,
             metadata={"reason": verdict.reason}
+        )
+
+    @staticmethod
+    def _blocked_unsanitizable(verdict: PolicyVerdict, payload: Dict[str, Any]) -> RouteDecision:
+        """Sanitization was required but no clean content exists: fail safe."""
+        return RouteDecision(
+            target=ExecutionTarget.BLOCKED,
+            reason=RouteReason.RESTRICTED,
+            transformed_payload=payload,
+            metadata={"policy_id": verdict.policy_id, "reason": "sanitization required but not available"}
         )
 
     def _record_route(self, decision: RouteDecision) -> None:

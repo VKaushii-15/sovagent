@@ -1,0 +1,40 @@
+# SovAgent default policy.
+#
+# Each rule has one predicate. When several rules match, the strictest
+# action wins: block > local_fallback > sanitize.
+#
+# Predicates: contains_pii, classification_above, path_restricted,
+#             role_not_allowed, tool_restricted
+# Actions:    block, sanitize (contains_pii only), local_fallback
+# applies_to: prompt, tool_call (default: both)
+
+name: default
+version: "1.0"
+description: Starter policy for regulated deployments. Adjust before production use.
+
+rules:
+  - id: pii-sanitize
+    description: Mask personal identifiers before anything leaves the organisation.
+    predicate: contains_pii
+    pii_types: [SSN, CREDIT_CARD, EMAIL, PHONE, IP_ADDRESS]
+    action: sanitize
+
+  - id: restricted-data-local
+    description: CONFIDENTIAL and RESTRICTED data may only be processed by the local model.
+    predicate: classification_above
+    min_classification: INTERNAL
+    action: local_fallback
+
+  - id: secret-paths
+    description: Never read or write secrets and system configuration.
+    predicate: path_restricted
+    restricted_paths: ["/etc/*", "*secret*", "*.env", "*.pem", "*id_rsa*"]
+    action: block
+
+  - id: destructive-tools-analyst
+    description: Analysts may not run destructive tools.
+    predicate: tool_restricted
+    applies_to: [tool_call]
+    applicable_roles: [analyst]
+    tools: ["delete_*", "drop_*", "sudo", "shell_exec"]
+    action: block

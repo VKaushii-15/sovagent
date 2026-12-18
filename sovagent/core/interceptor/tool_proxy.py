@@ -1,13 +1,15 @@
 """
 Tool Proxy: Egress interceptor for tool calls.
 
-Intercepts tool calls before execution, evaluates them against policy,
-and returns either the original args, sanitized args, or a block decision.
+Intercepts tool calls before execution, evaluates the tool name and its
+arguments against policy, and returns either the original args, sanitized
+args, a local-replan decision, or a block decision.
 """
 
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any
 import asyncio
+import json
 import logging
 import time
 
@@ -42,10 +44,11 @@ class ToolProxy:
     Tool Proxy Interceptor.
 
     Intercepts tool calls before execution and enforces policy.
-    Supports three outcomes:
+    Supports four outcomes:
     1. PERMITTED: Tool call is passed through unchanged
     2. SANITIZED: Tool arguments are transformed (sensitive data redacted)
-    3. BLOCKED: Tool call is rejected
+    3. REPLAN: The step must be re-planned on the local model
+    4. BLOCKED: Tool call is rejected
     """
 
     def __init__(self, policy_engine: PolicyEngine, config: Optional[ToolProxyConfig] = None):
@@ -59,32 +62,40 @@ class ToolProxy:
         self._policy_engine = policy_engine
         self.config = config or ToolProxyConfig()
         self._tool_registry: Dict[str, Dict[str, Any]] = {}
-        self._metrics: Dict[str, Any] = {
+        self._metrics: Dict[str, Any] = self._empty_metrics()
+
+        logger.info(f"ToolProxy initialized (enabled={self.config.enabled})")
+
+    @staticmethod
+    def _empty_metrics() -> Dict[str, Any]:
+        return {
             "total_calls": 0,
             "permitted": 0,
             "blocked": 0,
             "sanitized": 0,
+            "replan": 0,
             "avg_latency_ms": 0.0,
             "_latencies": []
         }
 
-        logger.info(f"ToolProxy initialized (enabled={self.config.enabled})")
-
     async def intercept_tool_call(
         self,
         tool_name: str,
-        args: Dict[str, Any]
+        args: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]] = None
     ) -> Tuple[str, Dict[str, Any]]:
         """
         Intercept and evaluate a tool call.
 
         Args:
             tool_name: Name of the tool being called
-            args: Arguments to the tool
+            args: Arguments to the tool (these are checked for sensitive data)
+            metadata: Optional caller context (user_id, user_role,
+                data_classification, resource_path)
 
         Returns:
             Tuple of (verdict_type, transformed_args)
-            verdict_type: "permitted", "blocked", or "sanitized"
+            verdict_type: "permitted", "sanitized", "replan" or "blocked"
             transformed_args: Original or sanitized arguments
         """
         if not self.config.enabled:
@@ -92,30 +103,40 @@ class ToolProxy:
             return ("permitted", args)
 
         start_time = time.time()
+        metadata = metadata or {}
+
+        if self.config.whitelisted_tools and tool_name not in self.config.whitelisted_tools:
+            self._record_metric("blocked", (time.time() - start_time) * 1000)
+            if self.config.audit_enabled:
+                logger.info(f"Tool call evaluation: tool={tool_name}, verdict=blocked, reason=not whitelisted")
+            return ("blocked", args)
 
         try:
-            # Build policy context from tool metadata
             context = PolicyContext(
+                user_id=metadata.get("user_id"),
+                user_role=metadata.get("user_role"),
                 resource_type="tool_call",
-                resource_path=tool_name,
-                metadata={"tool_name": tool_name, "args": args}
+                resource_path=metadata.get("resource_path"),
+                data_classification=metadata.get("data_classification"),
+                metadata={**metadata, "tool_name": tool_name, "args": args}
             )
 
-            # Evaluate tool call with timeout
+            # The name AND the arguments are evaluated, so sensitive data in
+            # the arguments is caught.
+            content = json.dumps({"tool": tool_name, "args": args}, sort_keys=True, default=str)
+
             verdict = await asyncio.wait_for(
                 asyncio.to_thread(
                     self._policy_engine.evaluate,
-                    tool_name,
+                    content,
                     context,
                     "tool_call"
                 ),
                 timeout=self.config.timeout_ms / 1000.0
             )
 
-            # Process verdict
             verdict_type, transformed = self._process_verdict(verdict, args)
 
-            # Record metrics
             latency_ms = (time.time() - start_time) * 1000
             self._record_metric(verdict_type, latency_ms)
 
@@ -129,13 +150,13 @@ class ToolProxy:
 
         except asyncio.TimeoutError:
             logger.warning(f"Policy evaluation timeout (>{self.config.timeout_ms}ms) for tool {tool_name}")
-            self._record_metric("blocked", time.time() - start_time)
+            self._record_metric("blocked", (time.time() - start_time) * 1000)
             return ("blocked", args)
 
         except Exception as e:
             logger.error(f"Unexpected error in tool proxy: {e}")
             # Fail safe: block on error
-            self._record_metric("blocked", time.time() - start_time)
+            self._record_metric("blocked", (time.time() - start_time) * 1000)
             return ("blocked", args)
 
     def register_tool(self, name: str, schema: Dict[str, Any]) -> None:
@@ -173,8 +194,14 @@ class ToolProxy:
         if not verdict.allowed:
             return ("blocked", original_args)
 
-        if verdict.requires_sanitization and verdict.sanitized_args:
-            return ("sanitized", verdict.sanitized_args)
+        if verdict.requires_local_fallback:
+            return ("replan", original_args)
+
+        if verdict.requires_sanitization:
+            if verdict.sanitized_args:
+                return ("sanitized", verdict.sanitized_args)
+            # Sanitization was required but no clean args exist: fail safe.
+            return ("blocked", original_args)
 
         return ("permitted", original_args)
 
@@ -182,20 +209,15 @@ class ToolProxy:
         """Record metrics for a tool call evaluation."""
         self._metrics["total_calls"] += 1
 
-        if verdict_type == "permitted":
-            self._metrics["permitted"] += 1
-        elif verdict_type == "blocked":
-            self._metrics["blocked"] += 1
-        elif verdict_type == "sanitized":
-            self._metrics["sanitized"] += 1
+        if verdict_type in ("permitted", "blocked", "sanitized", "replan"):
+            self._metrics[verdict_type] += 1
 
         latencies = self._metrics["_latencies"]
-        if isinstance(latencies, list):
-            latencies.append(latency_ms)
-            # Keep only last 1000 latencies
-            if len(latencies) > 1000:
-                latencies.pop(0)
-            self._metrics["avg_latency_ms"] = sum(latencies) / len(latencies)
+        latencies.append(latency_ms)
+        # Keep only last 1000 latencies
+        if len(latencies) > 1000:
+            latencies.pop(0)
+        self._metrics["avg_latency_ms"] = sum(latencies) / len(latencies)
 
     def get_metrics(self) -> Dict[str, Any]:
         """Get proxy metrics (excludes raw latency list)."""
@@ -205,12 +227,4 @@ class ToolProxy:
 
     def reset_metrics(self) -> None:
         """Reset all metrics to zero."""
-        self._metrics = {
-            "total_calls": 0,
-            "permitted": 0,
-            "blocked": 0,
-            "sanitized": 0,
-            "avg_latency_ms": 0.0,
-            "_latencies": []
-        }
-        logger.info("Proxy metrics reset")
+        self._metrics = self._empty_metrics()

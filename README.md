@@ -19,8 +19,10 @@ A framework for deploying autonomous AI agents in regulated institutions without
 2. **Pre-Execution Interception Proxy** (FastAPI middleware) - COMPLETE
    - Dual-surface interception (LLM prompts + MCP tool calls)
    - Policy evaluation before model inference and tool execution
-   - Three verdict paths: permitted → execute, sanitized → route, blocked → reject
-   - 41/41 tests passing with full coverage
+   - Four verdict paths: permitted → execute, sanitized → route, replan → local model, blocked → reject
+   - Tool-call arguments checked, PII sanitized, restricted data routed to the local model
+   - YAML policies validated with Pydantic; optional OPA/Rego evaluation
+   - FastAPI server: `uvicorn sovagent.core.interceptor.app:create_app --factory`
 3. **Adaptive Local Re-Planning** (Sanitization, task splitting, local SLM fallback) - PENDING
 4. **Cryptographic Merkle Ledger** (Tamper-evident compliance receipts) - PENDING
 5. **SovBench Evaluation** (100 enterprise tasks, sovereignty–utility Pareto frontier) - PENDING

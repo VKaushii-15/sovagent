@@ -4,6 +4,14 @@
 > **Target:** OPA/Rego compatible with Pydantic v2 validation
 > **Date:** 2026-12-10
 
+> **Implementation note (Phase 2):** the engine currently implements a simpler,
+> flat rule format: one `predicate` and one `action` per rule. See
+> `policies/default.yaml` and `sovagent/core/policy/schema.py`. The richer
+> `conditions` / `actions` / `alternatives` format below is the target design
+> and is not parsed yet. OPA evaluation uses a generic Rego program
+> (`sovagent/core/policy/rego/sovagent.rego`) that reads the YAML rules as
+> data, rather than compiling each rule to Rego.
+
 ---
 
 ## 1. Overview

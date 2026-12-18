@@ -42,7 +42,7 @@ This guide explains how to set up and contribute to **SovAgent** (Policy-Constra
 | **P5** | SovBench Evaluation | W9–W11 | 100-task benchmark suite |
 | **P6** | Analysis & Writeup | W11–W12 | Final paper, presentation |
 
-**Current Status:** P1 complete. Ready for P2.
+**Current Status:** P1 and P2 complete. Ready for P3.
 
 ---
 
@@ -144,12 +144,24 @@ pip install langchain langgraph mcp opa-python-client pydantic pyyaml \
 ### Phase 2: Interception Proxy
 
 ```bash
-# Start FastAPI server
-uvicorn sovagent.core.interceptor.app:app --reload --port 8000
+# Start FastAPI server (loads policies/ by default)
+uvicorn sovagent.core.interceptor.app:create_app --factory --reload --port 8000
 
-# Test endpoint
+# Optional: a different policy file or folder, or evaluate rules with OPA
+#   SOVAGENT_POLICY_PATH=policies/default.yaml
+#   SOVAGENT_OPA_URL=http://localhost:8181
+#   (start OPA with: opa run --server sovagent/core/policy/rego/sovagent.rego)
+
+# Test endpoints
 curl http://localhost:8000/health
+curl -X POST http://localhost:8000/v1/intercept/prompt \
+     -H "Content-Type: application/json" \
+     -d '{"prompt": "SSN 123-45-6789"}'
 ```
+
+Endpoints: `GET /health`, `POST /v1/intercept/prompt`, `POST /v1/intercept/tool`,
+`POST /v1/route/prompt`, `POST /v1/route/tool`, `GET /metrics`.
+Policies are YAML files in `policies/`; see `policies/default.yaml` for the rule format.
 
 ### Phase 3: Adaptive Planner
 
@@ -239,14 +251,16 @@ sovagent/
 # Activate environment first
 source .venv/bin/activate
 
-# Run full test suite
-pytest tests/ -v --tb=short --cov=sovagent
+# Run full test suite (tests live in sovagent/tests, set in pytest.ini)
+python -m pytest -v --tb=short --cov=sovagent
 
 # Run specific tests
-pytest tests/test_interceptor.py -v
-pytest tests/test_policy.py -v -k "test_rule"
-pytest tests/test_ledger.py -v
+python -m pytest sovagent/tests/test_policy_engine.py -v
+python -m pytest sovagent/tests/test_app.py -v
 ```
+
+The OPA parity tests in `sovagent/tests/test_opa.py` start a real OPA server and
+are skipped unless `opa` is on PATH or `SOVAGENT_OPA_BIN` points to the binary.
 
 ### Test Coverage Goals
 

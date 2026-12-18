@@ -1,0 +1,103 @@
+"""
+Policy schema for SovAgent, validated with Pydantic v2.
+
+A policy file is YAML (or a dict) of this shape:
+
+    name: default
+    version: "1.0"
+    rules:
+      - id: pii-sanitize
+        predicate: contains_pii
+        pii_types: [SSN, CREDIT_CARD]
+        action: sanitize
+
+Every rule has exactly one predicate. When the predicate matches, the rule's
+action applies. If several rules match, the strictest action wins:
+block > local_fallback > sanitize.
+"""
+
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Classification = Literal["PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED"]
+PiiType = Literal["CREDIT_CARD", "SSN", "EMAIL", "PHONE", "IP_ADDRESS"]
+Predicate = Literal[
+    "contains_pii",          # content matches one of pii_types
+    "classification_above",  # context.data_classification > min_classification
+    "path_restricted",       # a resource/argument path matches restricted_paths
+    "role_not_allowed",      # context.user_role is in forbidden_roles
+    "tool_restricted",       # tool name matches one of tools (tool calls only)
+]
+Action = Literal["block", "sanitize", "local_fallback"]
+ContentType = Literal["prompt", "tool_call"]
+
+CLASSIFICATION_LEVELS: Dict[str, int] = {
+    "PUBLIC": 0,
+    "INTERNAL": 1,
+    "CONFIDENTIAL": 2,
+    "RESTRICTED": 3,
+}
+
+# Strictness order used to pick the winning action when several rules match.
+ACTION_PRIORITY: Dict[str, int] = {"sanitize": 1, "local_fallback": 2, "block": 3}
+
+
+class PolicyRule(BaseModel):
+    """One policy rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    description: str = ""
+    predicate: Predicate
+    action: Optional[Action] = None
+    applies_to: List[ContentType] = Field(default_factory=lambda: ["prompt", "tool_call"])
+    applicable_roles: List[str] = Field(default_factory=list)
+
+    # Predicate parameters
+    pii_types: List[PiiType] = Field(default_factory=list)
+    min_classification: Classification = "PUBLIC"
+    restricted_paths: List[str] = Field(default_factory=list)
+    forbidden_roles: List[str] = Field(default_factory=list)
+    tools: List[str] = Field(default_factory=list)
+
+    # Legacy flag from the Phase 2 rule format: classification rules fall back
+    # to the local model unless this is false. Only used when action is unset.
+    fallback_to_local: bool = True
+
+    @model_validator(mode="after")
+    def _check_parameters(self) -> "PolicyRule":
+        required = {
+            "contains_pii": "pii_types",
+            "path_restricted": "restricted_paths",
+            "role_not_allowed": "forbidden_roles",
+            "tool_restricted": "tools",
+        }
+        param = required.get(self.predicate)
+        if param and not getattr(self, param):
+            raise ValueError(f"rule '{self.id}': predicate {self.predicate} needs a non-empty '{param}'")
+
+        if self.action is None:
+            if self.predicate == "classification_above" and self.fallback_to_local:
+                self.action = "local_fallback"
+            else:
+                self.action = "block"
+
+        if self.action == "sanitize" and self.predicate != "contains_pii":
+            raise ValueError(
+                f"rule '{self.id}': action 'sanitize' only works with predicate contains_pii"
+            )
+        return self
+
+
+class Policy(BaseModel):
+    """A named set of rules."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    version: str = "1.0"
+    description: str = ""
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    rules: List[PolicyRule]
