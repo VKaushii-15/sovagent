@@ -42,7 +42,7 @@ rules:
     applicable_roles: [analyst]
     tools: ["delete_*", "drop_*", "sudo", "shell_exec"]
     action: block
-
+# Change - go
   - id: domain-secrets-local
     description: Financial figures, project code names and legal clauses stay on the local model.
     predicate: contains_domain_secret
