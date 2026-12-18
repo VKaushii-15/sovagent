@@ -207,3 +207,77 @@ class TestToolCalls:
 ])
 def test_each_pii_type_detected(value, pii_type):
     assert PolicyEngine()._detect_pii(f"value: {value}", [pii_type])
+
+
+class TestPathTricks:
+    @pytest.fixture
+    def engine(self):
+        return make_engine({
+            "id": "secrets", "predicate": "path_restricted",
+            "restricted_paths": ["/etc/*", "*secret*", "*.env", "C:\\Windows\\*"],
+        })
+
+    @pytest.mark.parametrize("path", [
+        "/etc/shadow",
+        "/srv/../etc/shadow",
+        "/srv/app/../../etc/passwd",
+        "//etc//shadow",
+        "/./etc/./shadow",
+        "/ETC/Shadow",
+        "/srv/%2e%2e/etc/shadow",
+        "/srv/%252e%252e/etc/shadow",
+        "..\\..\\etc\\passwd",
+        "../../etc/passwd",
+        "../.env",
+        "C:\\App\\SECRET\\keys.txt",
+        "c:/windows/system32/config",
+        "/data/Config.ENV",
+    ])
+    def test_blocked(self, engine, path):
+        assert not engine.evaluate_tool_call("read_file", {"path": path}, PolicyContext()).allowed
+
+    @pytest.mark.parametrize("path", [
+        "/srv/report.pdf",
+        "/srv/etc/notes.txt",
+        "relative/file.txt",
+        "/home/user/environment.txt",
+    ])
+    def test_allowed(self, engine, path):
+        assert engine.evaluate_tool_call("read_file", {"path": path}, PolicyContext()).allowed
+
+    def test_resource_path_normalized(self, engine):
+        assert not engine.evaluate("x", PolicyContext(resource_path="/srv/../etc/hosts")).allowed
+
+
+class TestCache:
+    def test_cache_is_bounded(self):
+        engine = PolicyEngine(max_cache_entries=50)
+        for i in range(500):
+            engine.evaluate(f"prompt {i}", PolicyContext())
+        assert engine.cache_size == 50
+
+    def test_least_recently_used_dropped_first(self):
+        engine = PolicyEngine(max_cache_entries=2)
+        ctx = PolicyContext()
+        engine.evaluate("a", ctx)
+        engine.evaluate("b", ctx)
+        engine.evaluate("a", ctx)  # a is now most recent
+        engine.evaluate("c", ctx)  # evicts b
+        keys = list(engine._cache)
+        assert engine._get_cache_key("a", ctx) in keys
+        assert engine._get_cache_key("b", ctx) not in keys
+
+    def test_expired_entries_purged(self, monkeypatch):
+        import sovagent.core.policy.policy_engine as pe
+        now = [1000.0]
+        monkeypatch.setattr(pe.time, "time", lambda: now[0])
+        engine = PolicyEngine(cache_ttl=10)
+        for i in range(20):
+            engine.evaluate(f"p{i}", PolicyContext())
+        now[0] += 60
+        engine.evaluate("fresh", PolicyContext())
+        assert engine.cache_size == 1
+
+    def test_invalid_size(self):
+        with pytest.raises(ValueError):
+            PolicyEngine(max_cache_entries=0)

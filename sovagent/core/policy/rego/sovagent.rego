@@ -1,18 +1,33 @@
 # SovAgent generic policy evaluator for Open Policy Agent.
 #
 # This program does not hard-code any rules. The PolicyEngine pushes the
-# validated YAML policies to data.sovagent_config.policies and the PII regexes
-# to data.sovagent_config.pii_patterns; this file decides which rules match.
+# validated YAML policies to data.sovagent_config.policies, the PII regexes
+# to data.sovagent_config.pii_patterns, and a fingerprint of both to
+# data.sovagent_config.revision; this file decides which rules match.
 # The engine then picks the strictest action and does any sanitization.
 #
+# The decision includes the revision so the engine can tell when OPA has
+# lost or has stale policies (e.g. after a restart) and re-sync instead of
+# trusting an empty answer.
+#
 # Run:   opa run --server sovagent/core/policy/rego/sovagent.rego
-# Query: POST /v1/data/sovagent/policy/triggered  {"input": {...}}
+#        (optional: the engine uploads this file itself if OPA lacks it)
+# Query: POST /v1/data/sovagent/policy/decision  {"input": {...}}
+#
+# Paths in input.paths and patterns in restricted_paths arrive normalized
+# and lowercased from the engine.
 
 package sovagent.policy
 
 import rego.v1
 
 levels := {"PUBLIC": 0, "INTERNAL": 1, "CONFIDENTIAL": 2, "RESTRICTED": 3}
+
+default revision := null
+
+revision := data.sovagent_config.revision
+
+decision := {"revision": revision, "triggered": triggered}
 
 triggered contains match if {
 	some policy_id, policy in data.sovagent_config.policies

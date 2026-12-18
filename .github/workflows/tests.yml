@@ -1,0 +1,36 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    env:
+      OPA_VERSION: "1.23.3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install OPA (for the OPA parity tests)
+        run: |
+          curl -sSL -o opa "https://openpolicyagent.org/downloads/v${OPA_VERSION}/opa_linux_amd64_static"
+          curl -sSL -o opa.sha256 "https://openpolicyagent.org/downloads/v${OPA_VERSION}/opa_linux_amd64_static.sha256"
+          echo "$(cut -d' ' -f1 opa.sha256)  opa" | sha256sum --check
+          chmod +x opa
+          echo "SOVAGENT_OPA_BIN=$PWD/opa" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        run: python -m pytest -v --tb=short --cov=sovagent --cov-report=term

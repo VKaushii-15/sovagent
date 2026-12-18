@@ -88,6 +88,10 @@ class PolicyRule(BaseModel):
             raise ValueError(
                 f"rule '{self.id}': action 'sanitize' only works with predicate contains_pii"
             )
+
+        # Paths are matched case-insensitively with '/' separators, so store
+        # the patterns that way (the engine normalizes paths the same way).
+        self.restricted_paths = [p.replace("\\", "/").lower() for p in self.restricted_paths]
         return self
 
 

@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Virtual environments (each person makes their own)
+venv/
+.venv/
+env/
+
+# Secrets and local config
+.env
+.env.*
+config/api_keys.yaml
+
+# Runtime output
+*.log
+*.db
+*.sqlite3
+
+# Models and caches (large; download locally)
+models/
+*.gguf
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

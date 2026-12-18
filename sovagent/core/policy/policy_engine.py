@@ -14,14 +14,17 @@ written. Either way, when several rules match the strictest action wins:
 block > local_fallback > sanitize.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple, Union
+from urllib.parse import unquote
 import fnmatch
 import hashlib
 import json
 import logging
+import posixpath
 import re
 import time
 
@@ -51,7 +54,9 @@ _PATH_KEY_HINTS = ("path", "file", "dir")
 
 # Where the policies and patterns live inside OPA's data tree.
 OPA_DATA_ROOT = "sovagent_config"
-OPA_DECISION_PATH = "sovagent/policy/triggered"
+OPA_DECISION_PATH = "sovagent/policy/decision"
+OPA_MODULE_ID = "sovagent"
+REGO_FILE = Path(__file__).parent / "rego" / "sovagent.rego"
 
 
 class VerdictType(Enum):
@@ -140,8 +145,11 @@ class PolicyEngine:
     3. Returning structured PolicyVerdict objects, with sanitized content
        when the verdict is "sanitized"
 
-    If opa_url is given, rule matching is done by OPA; if OPA cannot be
-    reached the engine fails closed (blocks).
+    If opa_url is given, rule matching is done by OPA. Every OPA answer
+    carries the revision of the policies OPA holds; if it doesn't match
+    (e.g. OPA restarted and lost them), the engine re-uploads the policies,
+    and the Rego program if needed, then retries once. If OPA still can't
+    give a trustworthy answer the engine fails closed (blocks).
     """
 
     def __init__(
@@ -150,6 +158,7 @@ class PolicyEngine:
         cache_ttl: int = 300,
         opa_timeout_s: float = 2.0,
         http_client: Optional[httpx.Client] = None,
+        max_cache_entries: int = 10_000,
     ):
         """
         Initialize the policy engine.
@@ -159,14 +168,18 @@ class PolicyEngine:
             cache_ttl: Time-to-live for the verdict cache in seconds
             opa_timeout_s: Timeout for each OPA request
             http_client: httpx client to use for OPA (for tests); created if None
+            max_cache_entries: Maximum cached verdicts; least recently used
+                entries are dropped beyond this
         """
+        if max_cache_entries < 1:
+            raise ValueError("max_cache_entries must be at least 1")
         self._policies: Dict[str, Dict[str, Any]] = {}
         self._opa_url = opa_url.rstrip("/") if opa_url else None
         self._cache_ttl = cache_ttl
-        self._cache: Dict[str, PolicyVerdict] = {}
-        self._cache_timestamps: Dict[str, float] = {}
+        self._max_cache_entries = max_cache_entries
+        # key -> (verdict, time stored); order = least recently used first
+        self._cache: "OrderedDict[str, Tuple[PolicyVerdict, float]]" = OrderedDict()
         self._http: Optional[httpx.Client] = None
-        self._opa_patterns_pushed = False
 
         if self._opa_url:
             self._http = http_client or httpx.Client(timeout=opa_timeout_s)
@@ -200,10 +213,19 @@ class PolicyEngine:
 
         normalized = policy.model_dump()
 
-        if self._opa_url and not self._push_policy_to_opa(policy_id, normalized):
-            return False
-
+        previous = self._policies.get(policy_id)
         self._policies[policy_id] = normalized
+        if self._opa_url:
+            try:
+                self._push_opa_data()
+            except Exception as e:
+                logger.error(f"Could not push policy {policy_id} to OPA: {e}")
+                if previous is None:
+                    del self._policies[policy_id]
+                else:
+                    self._policies[policy_id] = previous
+                return False
+
         self.clear_cache()
         logger.info(f"Policy loaded: {policy_id} ({len(policy.rules)} rules)")
         return True
@@ -352,8 +374,12 @@ class PolicyEngine:
         tool_name: Optional[str],
         paths: List[str],
     ) -> List[_Match]:
-        """Ask OPA which rules match. Raises on any transport or format error."""
-        self._ensure_opa_patterns()
+        """
+        Ask OPA which rules match. Raises on any transport or format error.
+
+        If OPA's answer doesn't carry our policy revision (it restarted, lost
+        its data, or never had the Rego program), re-sync and retry once.
+        """
         payload = {
             "input": {
                 "content": content,
@@ -367,11 +393,22 @@ class PolicyEngine:
                 },
             }
         }
-        resp = self._http.post(f"{self._opa_url}/v1/data/{OPA_DECISION_PATH}", json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-        if "result" not in body:
-            raise RuntimeError("OPA returned no result; is rego/sovagent.rego loaded?")
+        expected = self._state_revision()
+        body = self._query_opa(payload)
+
+        if not self._decision_current(body, expected):
+            module_missing = "result" not in body
+            logger.warning(
+                "OPA policy state is stale or missing (restart?); re-syncing"
+                + (" and uploading the Rego program" if module_missing else "")
+            )
+            if module_missing:
+                self._upload_rego_module()
+            self._push_opa_data()
+            body = self._query_opa(payload)
+            if not self._decision_current(body, expected):
+                raise RuntimeError("OPA does not hold the current policies even after re-sync")
+
         return [
             _Match(
                 policy_id=m["policy_id"],
@@ -380,29 +417,47 @@ class PolicyEngine:
                 action=m["action"],
                 pii_types=list(m.get("pii_types") or []),
             )
-            for m in body["result"]
+            for m in body["result"]["triggered"]
         ]
 
-    def _push_policy_to_opa(self, policy_id: str, normalized: Dict[str, Any]) -> bool:
-        try:
-            self._ensure_opa_patterns()
-            resp = self._http.put(
-                f"{self._opa_url}/v1/data/{OPA_DATA_ROOT}/policies/{policy_id}", json=normalized
-            )
-            resp.raise_for_status()
-            return True
-        except Exception as e:
-            logger.error(f"Could not push policy {policy_id} to OPA: {e}")
-            return False
+    def _query_opa(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        resp = self._http.post(f"{self._opa_url}/v1/data/{OPA_DECISION_PATH}", json=payload)
+        resp.raise_for_status()
+        return resp.json()
 
-    def _ensure_opa_patterns(self) -> None:
-        if self._opa_patterns_pushed:
-            return
+    @staticmethod
+    def _decision_current(body: Dict[str, Any], expected_revision: str) -> bool:
+        result = body.get("result")
+        return (
+            isinstance(result, dict)
+            and result.get("revision") == expected_revision
+            and isinstance(result.get("triggered"), list)
+        )
+
+    def _state_revision(self) -> str:
+        """Fingerprint of everything pushed to OPA; changes whenever policies change."""
+        state = json.dumps({"policies": self._policies, "pii_patterns": PII_PATTERNS}, sort_keys=True)
+        return hashlib.sha256(state.encode()).hexdigest()
+
+    def _push_opa_data(self) -> None:
+        """Replace OPA's copy of the policies, patterns and revision in one write."""
         resp = self._http.put(
-            f"{self._opa_url}/v1/data/{OPA_DATA_ROOT}/pii_patterns", json=PII_PATTERNS
+            f"{self._opa_url}/v1/data/{OPA_DATA_ROOT}",
+            json={
+                "policies": self._policies,
+                "pii_patterns": PII_PATTERNS,
+                "revision": self._state_revision(),
+            },
         )
         resp.raise_for_status()
-        self._opa_patterns_pushed = True
+
+    def _upload_rego_module(self) -> None:
+        resp = self._http.put(
+            f"{self._opa_url}/v1/policies/{OPA_MODULE_ID}",
+            content=REGO_FILE.read_text(encoding="utf-8"),
+            headers={"Content-Type": "text/plain"},
+        )
+        resp.raise_for_status()
 
     # ------------------------------------------------------------------
     # Turning matches into a verdict
@@ -535,12 +590,35 @@ class PolicyEngine:
         return CLASSIFICATION_LEVELS.get(classification, 0)
 
     def _path_matches(self, path: str, pattern: str) -> bool:
-        """Check if path matches pattern ('*' also matches '/')."""
-        return fnmatch.fnmatchcase(path, pattern)
+        """Check if path matches pattern ('*' also matches '/'); case-insensitive."""
+        return fnmatch.fnmatchcase(path.lower(), pattern.lower())
+
+    @staticmethod
+    def _normalize_path(path: str) -> List[str]:
+        """
+        Normalize a path so tricks can't dodge path rules.
+
+        Decodes URL escapes (%2e%2e, repeatedly), turns '\\' into '/',
+        collapses '//', resolves '.' and '..', and lowercases. A relative path
+        that climbs with '../' can't be resolved without knowing the working
+        directory, so it is also checked as if anchored at '/' (stricter).
+        """
+        for _ in range(3):  # handle double/triple encoding
+            decoded = unquote(path)
+            if decoded == path:
+                break
+            path = decoded
+        path = re.sub(r"/+", "/", path.replace("\\", "/")).lower()
+        normalized = posixpath.normpath(path) if path else path
+        candidates = [normalized]
+        if normalized.startswith(".."):
+            stripped = re.sub(r"^(\.\./)+", "", normalized + "/").rstrip("/")
+            candidates.append("/" + stripped)
+        return [c for c in candidates if c and c != "."]
 
     def _collect_paths(self, context: PolicyContext, args: Optional[Dict[str, Any]]) -> List[str]:
-        """Paths checked by path_restricted: the resource path plus path-like args."""
-        paths = [context.resource_path] if context.resource_path else []
+        """Paths checked by path_restricted: the resource path plus path-like args, normalized."""
+        raw = [context.resource_path] if context.resource_path else []
 
         def walk(value: Any, key: str = "") -> None:
             if isinstance(value, dict):
@@ -550,10 +628,16 @@ class PolicyEngine:
                 for v in value:
                     walk(v, key)
             elif isinstance(value, str) and any(h in key.lower() for h in _PATH_KEY_HINTS):
-                paths.append(value)
+                raw.append(value)
 
         if isinstance(args, dict):
             walk(args)
+
+        paths: List[str] = []
+        for p in raw:
+            for candidate in self._normalize_path(p):
+                if candidate not in paths:
+                    paths.append(candidate)
         return paths
 
     def _get_cache_key(self, content: str, context: PolicyContext, content_type: str = "prompt") -> str:
@@ -574,20 +658,36 @@ class PolicyEngine:
         return f"{content_hash}:{context_hash}"
 
     def _get_cached_verdict(self, key: str) -> Optional[PolicyVerdict]:
-        """Get cached verdict if valid."""
-        if key in self._cache:
-            timestamp = self._cache_timestamps.get(key, 0)
-            if time.time() - timestamp < self._cache_ttl:
-                return self._cache[key]
-            # Expired - remove from cache
+        """Get cached verdict if still fresh, marking it recently used."""
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        verdict, stored_at = entry
+        if time.time() - stored_at >= self._cache_ttl:
             del self._cache[key]
-            del self._cache_timestamps[key]
-        return None
+            return None
+        self._cache.move_to_end(key)
+        return verdict
 
     def _cache_verdict(self, key: str, verdict: PolicyVerdict) -> None:
-        """Cache a verdict."""
-        self._cache[key] = verdict
-        self._cache_timestamps[key] = time.time()
+        """Cache a verdict, dropping expired and least recently used entries."""
+        now = time.time()
+        self._cache[key] = (verdict, now)
+        self._cache.move_to_end(key)
+
+        # Expired entries tend to sit at the least-recently-used end.
+        while self._cache:
+            oldest_key, (_, stored_at) = next(iter(self._cache.items()))
+            if now - stored_at < self._cache_ttl:
+                break
+            del self._cache[oldest_key]
+
+        while len(self._cache) > self._max_cache_entries:
+            self._cache.popitem(last=False)
+
+    @property
+    def cache_size(self) -> int:
+        return len(self._cache)
 
     def list_policies(self) -> List[str]:
         """List all loaded policy IDs."""
@@ -596,4 +696,3 @@ class PolicyEngine:
     def clear_cache(self) -> None:
         """Clear the policy verdict cache."""
         self._cache.clear()
-        self._cache_timestamps.clear()

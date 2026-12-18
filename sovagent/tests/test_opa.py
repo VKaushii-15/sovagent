@@ -1,16 +1,19 @@
 """
 Tests for OPA-backed policy evaluation.
 
-The fake-transport tests always run. The parity test starts a real OPA server
-and checks that OPA and the built-in evaluator give the same verdicts; it is
-skipped unless an `opa` binary is on PATH or SOVAGENT_OPA_BIN points to one.
+The fake-OPA tests always run. The real-OPA tests start an OPA server and
+are skipped unless an `opa` binary is on PATH or SOVAGENT_OPA_BIN points to
+one. They check that OPA and the built-in evaluator give the same verdicts,
+and that an OPA restart (lost policies) doesn't turn into "permit everything".
 """
 
+import json
 import os
 import shutil
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -18,6 +21,7 @@ import pytest
 
 from sovagent.core.policy.policy_engine import (
     OPA_DATA_ROOT,
+    OPA_MODULE_ID,
     PII_PATTERNS,
     PolicyContext,
     PolicyEngine,
@@ -32,73 +36,147 @@ POLICY = {
     "name": "t",
     "rules": [{"id": "ssn", "predicate": "contains_pii", "pii_types": ["SSN"], "action": "sanitize"}],
 }
+SSN_MATCH = {
+    "policy_id": "t", "rule_id": "ssn", "predicate": "contains_pii",
+    "action": "sanitize", "pii_types": ["SSN"],
+}
 
 
-def fake_opa(handler):
-    return httpx.Client(transport=httpx.MockTransport(handler))
+class FakeOpa:
+    """
+    Minimal stand-in for an OPA server. It stores pushed data and answers
+    decisions with whatever `triggered` the test sets, plus the stored
+    revision, the way the real Rego program does.
+    """
+
+    def __init__(self, module_loaded=True):
+        self.data = None
+        self.module_loaded = module_loaded
+        self.triggered = []
+        self.down = False
+        self.reject_writes = False
+        self.requests = []
+
+    def restart(self, keep_module=True):
+        self.data = None
+        self.module_loaded = keep_module
+
+    def handler(self, req):
+        self.requests.append((req.method, req.url.path))
+        if self.down:
+            raise httpx.ConnectError("down")
+        if req.method == "PUT":
+            if self.reject_writes:
+                return httpx.Response(500)
+            if req.url.path == f"/v1/data/{OPA_DATA_ROOT}":
+                self.data = json.loads(req.content)
+            elif req.url.path == f"/v1/policies/{OPA_MODULE_ID}":
+                self.module_loaded = True
+            return httpx.Response(204)
+        if not self.module_loaded:
+            return httpx.Response(200, json={})
+        revision = (self.data or {}).get("revision")
+        return httpx.Response(200, json={"result": {"revision": revision, "triggered": self.triggered}})
+
+    def engine(self):
+        return PolicyEngine(opa_url="http://opa:8181/", http_client=httpx.Client(
+            transport=httpx.MockTransport(self.handler)))
+
+    def count(self, method, path):
+        return self.requests.count((method, path))
+
+
+DATA_PATH = f"/v1/data/{OPA_DATA_ROOT}"
+MODULE_PATH = f"/v1/policies/{OPA_MODULE_ID}"
 
 
 class TestFakeOpa:
-    def test_policies_and_patterns_pushed_on_load(self):
-        seen = []
-
-        def handler(req):
-            seen.append((req.method, req.url.path))
-            return httpx.Response(204)
-
-        engine = PolicyEngine(opa_url="http://opa:8181/", http_client=fake_opa(handler))
+    def test_load_pushes_policies_patterns_and_revision(self):
+        opa = FakeOpa()
+        engine = opa.engine()
         assert engine.load_policy("t", POLICY)
-        assert ("PUT", f"/v1/data/{OPA_DATA_ROOT}/pii_patterns") in seen
-        assert ("PUT", f"/v1/data/{OPA_DATA_ROOT}/policies/t") in seen
+        assert set(opa.data) == {"policies", "pii_patterns", "revision"}
+        assert opa.data["pii_patterns"] == PII_PATTERNS
+        assert opa.data["policies"]["t"]["name"] == "t"
+        assert opa.data["revision"] == engine._state_revision()
 
     def test_load_fails_if_opa_rejects(self):
-        engine = PolicyEngine(opa_url="http://opa", http_client=fake_opa(lambda r: httpx.Response(500)))
+        opa = FakeOpa()
+        opa.reject_writes = True
+        engine = opa.engine()
         assert engine.load_policy("t", POLICY) is False
         assert engine.list_policies() == []
 
-    def test_opa_matches_become_sanitized_verdict(self):
-        def handler(req):
-            if req.method == "PUT":
-                return httpx.Response(204)
-            return httpx.Response(200, json={"result": [{
-                "policy_id": "t", "rule_id": "ssn", "predicate": "contains_pii",
-                "action": "sanitize", "pii_types": ["SSN"],
-            }]})
-
-        engine = PolicyEngine(opa_url="http://opa", http_client=fake_opa(handler))
+    def test_matches_become_sanitized_verdict(self):
+        opa = FakeOpa()
+        engine = opa.engine()
         assert engine.load_policy("t", POLICY)
+        opa.triggered = [SSN_MATCH]
         v = engine.evaluate("SSN 123-45-6789", PolicyContext())
         assert v.verdict_type == VerdictType.SANITIZED
         assert v.sanitized_prompt == "SSN [SSN_1]"
 
-    def test_unreachable_opa_fails_closed(self):
-        def handler(req):
-            raise httpx.ConnectError("down")
+    def test_restart_triggers_resync_instead_of_permitting(self):
+        opa = FakeOpa()
+        engine = opa.engine()
+        assert engine.load_policy("t", POLICY)
+        opa.triggered = [SSN_MATCH]
+        opa.restart()  # data lost; the old answer would be "no rules match"
+        v = engine.evaluate("SSN 123-45-6789", PolicyContext())
+        assert v.verdict_type == VerdictType.SANITIZED
+        assert opa.count("PUT", DATA_PATH) == 2  # load + resync
+        assert opa.count("PUT", MODULE_PATH) == 0
 
-        engine = PolicyEngine(opa_url="http://opa", http_client=fake_opa(handler))
+    def test_missing_module_is_uploaded(self):
+        opa = FakeOpa(module_loaded=False)
+        engine = opa.engine()
+        assert engine.load_policy("t", POLICY)
+        assert engine.evaluate("hello", PolicyContext()).allowed
+        assert opa.count("PUT", MODULE_PATH) == 1
+
+    def test_still_stale_after_resync_blocks(self):
+        opa = FakeOpa()
+        engine = opa.engine()
+        assert engine.load_policy("t", POLICY)
+        opa.handler_orig = opa.handler
+
+        def always_stale(req):
+            if req.method == "POST":
+                return httpx.Response(200, json={"result": {"revision": "old", "triggered": []}})
+            return opa.handler_orig(req)
+
+        engine._http = httpx.Client(transport=httpx.MockTransport(always_stale))
         v = engine.evaluate("hello", PolicyContext())
+        assert not v.allowed
+
+    def test_unreachable_opa_fails_closed(self):
+        opa = FakeOpa()
+        opa.down = True
+        v = opa.engine().evaluate("hello", PolicyContext())
         assert not v.allowed
         assert "unavailable" in v.reason
 
-    def test_missing_result_fails_closed(self):
-        engine = PolicyEngine(opa_url="http://opa", http_client=fake_opa(lambda r: httpx.Response(200, json={})))
-        assert not engine.evaluate("hello", PolicyContext()).allowed
-
     def test_failures_are_not_cached(self):
-        state = {"up": False}
-
-        def handler(req):
-            if not state["up"]:
-                raise httpx.ConnectError("down")
-            if req.method == "PUT":
-                return httpx.Response(204)
-            return httpx.Response(200, json={"result": []})
-
-        engine = PolicyEngine(opa_url="http://opa", http_client=fake_opa(handler))
+        opa = FakeOpa()
+        engine = opa.engine()
+        opa.down = True
         assert not engine.evaluate("hello", PolicyContext()).allowed
-        state["up"] = True
+        opa.down = False
         assert engine.evaluate("hello", PolicyContext()).allowed
 
+    def test_reload_changes_revision(self):
+        opa = FakeOpa()
+        engine = opa.engine()
+        engine.load_policy("t", POLICY)
+        first = opa.data["revision"]
+        engine.load_policy("u", {**POLICY, "name": "u"})
+        assert opa.data["revision"] != first
+        assert set(opa.data["policies"]) == {"t", "u"}
+
+
+# ----------------------------------------------------------------------
+# Real OPA
+# ----------------------------------------------------------------------
 
 def _opa_binary():
     return os.environ.get("SOVAGENT_OPA_BIN") or shutil.which("opa")
@@ -110,16 +188,16 @@ def _free_port():
         return s.getsockname()[1]
 
 
-@pytest.fixture(scope="module")
-def opa_url():
+@contextmanager
+def _run_opa(with_rego=True):
     binary = _opa_binary()
     if not binary:
         pytest.skip("opa binary not found (set SOVAGENT_OPA_BIN or put opa on PATH)")
     port = _free_port()
-    proc = subprocess.Popen(
-        [binary, "run", "--server", "--addr", f"127.0.0.1:{port}", str(REGO)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    cmd = [binary, "run", "--server", "--addr", f"127.0.0.1:{port}"]
+    if with_rego:
+        cmd.append(str(REGO))
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     url = f"http://127.0.0.1:{port}"
     try:
         for _ in range(100):
@@ -137,6 +215,12 @@ def opa_url():
         proc.wait(timeout=10)
 
 
+@pytest.fixture(scope="module")
+def opa_url():
+    with _run_opa(with_rego=True) as url:
+        yield url
+
+
 PARITY_CASES = [
     ("prompt", "hello world", {}),
     ("prompt", "Email jane@corp.com, SSN 123-45-6789", {}),
@@ -147,6 +231,9 @@ PARITY_CASES = [
     ("tool", ("read_file", {"path": "/etc/shadow"}), {}),
     ("tool", ("read_file", {"path": "/srv/app/config.env"}), {}),
     ("tool", ("read_file", {"path": "/srv/report.pdf"}), {}),
+    ("tool", ("read_file", {"path": "/srv/../ETC/Shadow"}), {}),
+    ("tool", ("read_file", {"path": "..\\..\\etc\\passwd"}), {}),
+    ("tool", ("read_file", {"path": "C:\\App\\SECRET\\k.txt"}), {}),
     ("tool", ("send_email", {"to": "hr", "body": "SSN 123-45-6789"}), {}),
     ("tool", ("delete_table", {"t": "users"}), {"user_role": "analyst"}),
     ("tool", ("delete_table", {"t": "users"}), {"user_role": "admin"}),
@@ -179,3 +266,23 @@ def test_opa_uses_same_pii_patterns(opa_url):
     assert engine.load_policy("t", POLICY)
     stored = httpx.get(f"{opa_url}/v1/data/{OPA_DATA_ROOT}/pii_patterns").json()["result"]
     assert stored == PII_PATTERNS
+
+
+def test_real_opa_lost_data_is_resynced_not_permitted(opa_url):
+    engine = PolicyEngine(opa_url=opa_url)
+    assert engine.load_policy_path(DEFAULT_POLICY) == ["default"]
+    # Simulate an OPA restart: its copy of the policies disappears.
+    assert httpx.delete(f"{opa_url}/v1/data/{OPA_DATA_ROOT}").status_code == 204
+    v = engine.evaluate_tool_call("read_file", {"path": "/etc/shadow"}, PolicyContext())
+    assert v.verdict_type == VerdictType.BLOCKED
+    assert v.metadata.get("error") is None, v.metadata  # blocked by the rule, after resync
+    assert "secret-paths" in v.metadata["rules_matched"]
+
+
+def test_real_opa_without_rego_gets_it_uploaded():
+    with _run_opa(with_rego=False) as url:
+        engine = PolicyEngine(opa_url=url)
+        assert engine.load_policy_path(DEFAULT_POLICY) == ["default"]
+        v = engine.evaluate("SSN 123-45-6789", PolicyContext())
+        assert v.verdict_type == VerdictType.SANITIZED
+        assert v.sanitized_prompt == "SSN [SSN_1]"

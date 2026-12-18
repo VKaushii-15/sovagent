@@ -1,0 +1,25 @@
+# Example API keys file. Copy to config/api_keys.yaml (which git ignores) and
+# replace these entries with your own.
+#
+# Generate a key and its entry with:
+#   python -m sovagent.core.interceptor.auth --user-id hr-agent --role analyst --min-classification CONFIDENTIAL
+#
+# Only the SHA-256 hash of each key is stored here. The role decides which
+# policy rules apply; min_classification is the lowest data level this
+# caller's requests are treated as (requests may raise it, never lower it).
+#
+# The two entries below are demo placeholders whose keys are written in the
+# comments: never use them outside local testing.
+
+keys:
+  # key: sov_demo_analyst_key_do_not_use
+  - user_id: analyst-demo
+    role: analyst
+    min_classification: PUBLIC
+    key_sha256: f3eecf632a1ac5bb1d1a1fb745a8bccb61496806a99aad2367d0d7a88ee09370
+
+  # key: sov_demo_hr_agent_key_do_not_use
+  - user_id: hr-agent
+    role: analyst
+    min_classification: CONFIDENTIAL
+    key_sha256: 862964955b5e96044f3abe98cb7df7a44ceb8b94d94818c5d74550206a523c4a

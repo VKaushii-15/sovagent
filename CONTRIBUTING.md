@@ -14,7 +14,7 @@ This guide explains how to set up and contribute to **SovAgent** (Policy-Constra
 6. [Code Structure](#code-structure)  
 7. [Testing](#testing)  
 8. [Contributing Guidelines](#contributing-guidelines)  
-9. [Quick Start Script](#quick-start-script)
+9. [Quick Start](#quick-start)
 
 ---
 
@@ -51,91 +51,72 @@ This guide explains how to set up and contribute to **SovAgent** (Policy-Constra
 ### Prerequisites
 
 ```yaml
-OS: macOS (Apple Silicon M-series recommended)
-Python: 3.11+ (3.14.9 confirmed)
-Disk: 5–10 GB for models + code
-RAM: 16 GB recommended
+OS: Windows 10/11, macOS or Linux
+Python: 3.11+ (current code tested on 3.11-3.14; Phase 3 packages: prefer 3.11-3.12)
+Disk: ~200 MB for Phase 2; 5-10 GB once Phase 3 models are added
+RAM: 16 GB recommended for Phase 3+ (local LLM)
 ```
 
-### Quick Setup Commands
+### Quick Setup
+
+Run from the folder you cloned the repo into.
+
+**Windows (PowerShell)**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+**macOS / Linux**
 
 ```bash
-# Navigate to project
-cd "/Users/kaushiikvenkatesh/Documents/GitHub Repos/major project"
-
-# Create virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
-
-# Install dependencies
 pip install -r requirements.txt
+```
 
-# Download spaCy model
+`venv/` and `.venv/` are git-ignored: everyone makes their own. (An old
+macOS `venv/` used to be committed; if you still have one, delete it and
+create `.venv` as above.)
+
+### API keys for the server
+
+The server needs an API key file unless you run it in dev mode:
+
+```bash
+# Generate a key; prints the key and the entry to paste into the file
+python -m sovagent.core.interceptor.auth --user-id me --role analyst
+```
+
+Copy `config/api_keys.example.yaml` to `config/api_keys.yaml` (git-ignored) and
+put your entries there. For quick local testing you can skip keys with
+`SOVAGENT_DEV_MODE=1`, which trusts whatever role the request claims.
+
+### Phase 3+ setup (not needed yet)
+
+```bash
+pip install -r requirements-phase3.txt
 python -m spacy download en_core_web_sm
 ```
 
-### Local LLM Setup (Required for P3+)
+Local LLM via Ollama: install from https://ollama.com (Windows/macOS/Linux
+installers; `brew install ollama` also works on macOS), then:
 
 ```bash
-# Install Ollama
-brew install ollama
-
-# Start Ollama daemon
-ollama serve &
-
-# Run Ollama in background with nohup
-nohup ollama serve > ollama.log 2>&1 &
-
-# Download Llama-3.1-8B model
-ollama pull llama3.1:8b
+ollama pull llama3.1:8b   # the Ollama app/service serves it on localhost:11434
 ```
 
 ---
 
 ## Dependencies
 
-### Required Packages (from `requirements.txt`)
-
-```yaml
-# Core orchestration
-langchain==0.1.14
-langgraph==0.0.42
-mcp==0.1.0
-
-# Policy engine
-opa-python-client==1.0.0
-pydantic==2.5.3
-pyyaml==6.0.1
-
-# Semantic tagging
-presidio-analyzer==0.2.5
-presidio-anonymizer==0.2.5
-spacy==3.7.2
-transformers==4.36.2
-torch==2.1.2
-
-# Cryptography
-cryptography==41.0.7
-pycryptodome==3.19.0
-
-# Local LLM
-llama-cpp-python==0.2.33
-ollama==0.1.0
-
-# API server
-fastapi==0.109.0
-uvicorn==0.27.0
-```
-
-### Install All at Once
-
-```bash
-pip install langchain langgraph mcp opa-python-client pydantic pyyaml \
-    presidio-analyzer presidio-anonymizer spacy transformers torch \
-    cryptography pycryptodome llama-cpp-python ollama \
-    fastapi uvicorn httpx aiohttp \
-    sqlalchemy python-json-logger structlog
-```
+- `requirements.txt`: what the current code needs (FastAPI, Pydantic, PyYAML, httpx, pytest).
+- `requirements-phase3.txt`: packages planned for Phase 3 onwards (LangGraph, MCP, Presidio,
+  spaCy, Transformers/PyTorch, Ollama, cryptography, SQLAlchemy, pandas). Not yet install-tested.
+- OPA (optional): download the `opa` binary from https://www.openpolicyagent.org/docs/latest/#running-opa
+  to evaluate policies with OPA and to run the OPA tests locally.
 
 ---
 
@@ -144,24 +125,34 @@ pip install langchain langgraph mcp opa-python-client pydantic pyyaml \
 ### Phase 2: Interception Proxy
 
 ```bash
-# Start FastAPI server (loads policies/ by default)
+# Start FastAPI server (loads policies/ and config/api_keys.yaml by default)
 uvicorn sovagent.core.interceptor.app:create_app --factory --reload --port 8000
 
-# Optional: a different policy file or folder, or evaluate rules with OPA
-#   SOVAGENT_POLICY_PATH=policies/default.yaml
-#   SOVAGENT_OPA_URL=http://localhost:8181
-#   (start OPA with: opa run --server sovagent/core/policy/rego/sovagent.rego)
+# Environment variables (all optional):
+#   SOVAGENT_POLICY_PATH=policies/default.yaml   policy file or folder
+#   SOVAGENT_API_KEYS_PATH=config/api_keys.yaml  API keys file
+#   SOVAGENT_DEV_MODE=1                          run without keys (local testing only)
+#   SOVAGENT_OPA_URL=http://localhost:8181       evaluate rules with OPA
+#   (start OPA with: opa run --server; the engine uploads the Rego program itself)
 
 # Test endpoints
 curl http://localhost:8000/health
 curl -X POST http://localhost:8000/v1/intercept/prompt \
+     -H "Authorization: Bearer <your key>" \
      -H "Content-Type: application/json" \
      -d '{"prompt": "SSN 123-45-6789"}'
 ```
 
-Endpoints: `GET /health`, `POST /v1/intercept/prompt`, `POST /v1/intercept/tool`,
+Endpoints: `GET /health` (no key needed), `POST /v1/intercept/prompt`, `POST /v1/intercept/tool`,
 `POST /v1/route/prompt`, `POST /v1/route/tool`, `GET /metrics`.
-Policies are YAML files in `policies/`; see `policies/default.yaml` for the rule format.
+
+- **Identity comes from the API key.** `user_id`, `user_role` and the minimum `data_classification`
+  are taken from the key; the same fields in a request body are ignored (a request may raise the
+  classification, never lower it).
+- **Policies** are YAML files in `policies/`; see `policies/default.yaml` for the rule format.
+- **Paths** are normalized before matching (`..`, `\\`, `%2e`, case), so `/srv/../etc/shadow` matches `/etc/*`.
+- **OPA**: every answer carries the policy revision; if OPA restarted and lost the policies the
+  engine re-uploads them, and blocks if it still can't get a trustworthy answer.
 
 ### Phase 3: Adaptive Planner
 
@@ -248,8 +239,7 @@ sovagent/
 ### Run All Tests
 
 ```bash
-# Activate environment first
-source .venv/bin/activate
+# Activate your environment first (see Quick Setup)
 
 # Run full test suite (tests live in sovagent/tests, set in pytest.ini)
 python -m pytest -v --tb=short --cov=sovagent
@@ -312,53 +302,19 @@ docs: Update ARCHITECTURE.md with dual-surface diagram
 
 ---
 
-## Quick Start Script
+## Quick Start
 
-Create `setup_and_test.sh`:
+From the repo folder, after the setup above:
 
 ```bash
-#!/bin/bash
-set -e
-
-echo "=== SovAgent Setup Script ==="
-
-cd "/Users/kaushiikvenkatesh/Documents/GitHub Repos/major project"
-
-# 1. Virtual environment
-echo "Creating virtual environment..."
-python3 -m venv .venv
-source .venv/bin/activate
-
-# 2. Install dependencies
-echo "Installing dependencies..."
-pip install -r requirements.txt
-
-# 3. Download spaCy model
-echo "Downloading spaCy model..."
-python -m spacy download en_core_web_sm
-
-# 4. Start Ollama
-echo "Starting Ollama..."
-if ! pgrep -f "ollama serve" > /dev/null; then
-    nohup ollama serve > ollama.log 2>&1 &
-    sleep 2
-fi
-
-# 5. Pull model
-echo "Pulling Llama-3.1-8B model..."
-ollama pull llama3.1:8b
-
-# 6. Verify installation
-echo "Verifying..."
-python -c "
-import fastapi, pydantic, spacy, ollama
-print('✅ All core dependencies working')
-"
-
-echo "=== Setup Complete! ==="
-echo "Run 'source .venv/bin/activate' to activate environment"
-echo "Run 'pytest tests/ -v' to run tests"
+python -m pytest                 # all tests (OPA tests skip without an opa binary)
+SOVAGENT_DEV_MODE=1 uvicorn sovagent.core.interceptor.app:create_app --factory --port 8000
 ```
+
+On Windows PowerShell set the variable first: `$env:SOVAGENT_DEV_MODE = "1"`.
+
+Tests also run on GitHub for every push (`.github/workflows/tests.yml`),
+including the OPA tests.
 
 ---
 

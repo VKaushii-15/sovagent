@@ -5,28 +5,43 @@ Run it with:
 
     uvicorn sovagent.core.interceptor.app:create_app --factory --port 8000
 
+Every endpoint except /health needs an API key, sent as
+"Authorization: Bearer <key>" or "X-API-Key: <key>". The caller's user id,
+role and minimum data classification come from the key (see auth.py); the
+request body can't override them.
+
 Environment variables:
-    SOVAGENT_POLICY_PATH  Policy YAML file or directory (default: policies)
-    SOVAGENT_OPA_URL      Open Policy Agent server URL (optional). If set,
-                          rules are evaluated by OPA; OPA must be running with
-                          sovagent/core/policy/rego/sovagent.rego loaded.
+    SOVAGENT_POLICY_PATH    Policy YAML file or directory (default: policies)
+    SOVAGENT_API_KEYS_PATH  API keys file (default: config/api_keys.yaml)
+    SOVAGENT_DEV_MODE       Set to 1 to run without a keys file. Requests are
+                            then trusted as sent, including user_role: for
+                            local development only.
+    SOVAGENT_OPA_URL        Open Policy Agent server URL (optional)
 """
 
 import logging
 import os
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from sovagent.core.interceptor.auth import (
+    Identity,
+    authenticate,
+    effective_metadata,
+    load_api_keys,
+)
 from sovagent.core.interceptor.llm_gateway import LLMGateway, GatewayConfig
 from sovagent.core.interceptor.router import ExecutionTarget, RouteDecision, Router
 from sovagent.core.interceptor.tool_proxy import ToolProxy, ToolProxyConfig
 from sovagent.core.policy.policy_engine import PolicyEngine
+from sovagent.core.policy.schema import CLASSIFICATION_LEVELS
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_POLICY_PATH = "policies"
+DEFAULT_API_KEYS_PATH = "config/api_keys.yaml"
 
 
 class PromptRequest(BaseModel):
@@ -54,18 +69,26 @@ def _route_response(decision: RouteDecision) -> Dict[str, Any]:
     }
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
 def create_app(
     policy_engine: Optional[PolicyEngine] = None,
     policy_path: Optional[str] = None,
     opa_url: Optional[str] = None,
     gateway_config: Optional[GatewayConfig] = None,
     proxy_config: Optional[ToolProxyConfig] = None,
+    api_keys: Optional[Dict[str, Identity]] = None,
+    api_keys_path: Optional[str] = None,
+    dev_mode: Optional[bool] = None,
 ) -> FastAPI:
     """
     Build the FastAPI app.
 
-    Pass a ready PolicyEngine (tests), or let this build one from
-    policy_path / opa_url, which default to the environment variables above.
+    Pass a ready PolicyEngine and api_keys (tests), or let this build them
+    from the arguments / environment variables above. Raises RuntimeError if
+    there are no API keys and dev mode is off.
     """
     if policy_engine is None:
         opa_url = opa_url or os.environ.get("SOVAGENT_OPA_URL") or None
@@ -80,6 +103,53 @@ def create_app(
                 "Set SOVAGENT_POLICY_PATH."
             )
 
+    if dev_mode is None:
+        dev_mode = _env_flag("SOVAGENT_DEV_MODE")
+    if api_keys is None:
+        api_keys_path = api_keys_path or os.environ.get("SOVAGENT_API_KEYS_PATH", DEFAULT_API_KEYS_PATH)
+        if os.path.exists(api_keys_path):
+            api_keys = load_api_keys(api_keys_path)
+            logger.info(f"Loaded {len(api_keys)} API key(s) from {api_keys_path}")
+        elif not dev_mode:
+            raise RuntimeError(
+                f"No API keys file at {api_keys_path}. Create one (see "
+                "config/api_keys.example.yaml) or set SOVAGENT_DEV_MODE=1 for local development."
+            )
+    if not api_keys:
+        api_keys = {}
+        logger.warning("DEV MODE: no API keys; requests are trusted as sent, including user_role.")
+
+    auth_mode = "api_key" if api_keys else "dev_mode"
+
+    def identify(
+        authorization: Optional[str] = Header(default=None),
+        x_api_key: Optional[str] = Header(default=None),
+    ) -> Optional[Identity]:
+        if not api_keys:
+            return None  # dev mode
+        key = x_api_key
+        if not key and authorization and authorization.lower().startswith("bearer "):
+            key = authorization[7:].strip()
+        identity = authenticate(key, api_keys)
+        if identity is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid API key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return identity
+
+    def caller_metadata(identity: Optional[Identity], metadata: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            if identity is None:
+                requested = metadata.get("data_classification")
+                if requested is not None and requested not in CLASSIFICATION_LEVELS:
+                    raise ValueError(f"unknown data_classification {requested!r}")
+                return metadata
+            return effective_metadata(identity, metadata)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+
     gateway = LLMGateway(policy_engine, gateway_config)
     proxy = ToolProxy(policy_engine, proxy_config)
     router = Router(policy_engine)
@@ -87,50 +157,69 @@ def create_app(
     app = FastAPI(
         title="SovAgent Interception Layer",
         description="Checks LLM prompts and tool calls against sovereignty policy before they run.",
-        version="0.2.0",
+        version="0.2.1",
     )
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
         return {
             "status": "ok",
+            "auth": auth_mode,
             "policies": policy_engine.list_policies(),
             "opa_url": policy_engine.opa_url,
         }
 
     @app.post("/v1/intercept/prompt")
-    async def intercept_prompt(req: PromptRequest) -> Dict[str, Any]:
+    async def intercept_prompt(
+        req: PromptRequest, identity: Optional[Identity] = Depends(identify)
+    ) -> Dict[str, Any]:
         """Check a prompt before it is sent to an LLM."""
-        verdict, prompt = await gateway.intercept_prompt(req.prompt, req.metadata)
+        verdict, prompt = await gateway.intercept_prompt(
+            req.prompt, caller_metadata(identity, req.metadata)
+        )
         return {"verdict": verdict, "prompt": prompt}
 
     @app.post("/v1/intercept/tool")
-    async def intercept_tool(req: ToolCallRequest) -> Dict[str, Any]:
+    async def intercept_tool(
+        req: ToolCallRequest, identity: Optional[Identity] = Depends(identify)
+    ) -> Dict[str, Any]:
         """Check a tool call (name and arguments) before it runs."""
-        verdict, args = await proxy.intercept_tool_call(req.tool_name, req.args, req.metadata)
+        verdict, args = await proxy.intercept_tool_call(
+            req.tool_name, req.args, caller_metadata(identity, req.metadata)
+        )
         return {"verdict": verdict, "args": args}
 
     @app.post("/v1/route/prompt")
-    async def route_prompt(req: RoutePromptRequest) -> Dict[str, Any]:
+    async def route_prompt(
+        req: RoutePromptRequest, identity: Optional[Identity] = Depends(identify)
+    ) -> Dict[str, Any]:
         """Decide where a prompt should run: cloud LLM, local model, or nowhere."""
         primary = ExecutionTarget.LOCAL_SLM if req.prefer_local else ExecutionTarget.CLOUD_LLM
         decision = router.route_with_fallback(
-            req.prompt, req.metadata, primary, cloud_available=req.cloud_available
+            req.prompt,
+            caller_metadata(identity, req.metadata),
+            primary,
+            cloud_available=req.cloud_available,
         )
         return _route_response(decision)
 
     @app.post("/v1/route/tool")
-    async def route_tool(req: ToolCallRequest) -> Dict[str, Any]:
+    async def route_tool(
+        req: ToolCallRequest, identity: Optional[Identity] = Depends(identify)
+    ) -> Dict[str, Any]:
         """Decide where a tool call should go: executor, local model, or nowhere."""
-        decision = await router.route_tool_call_async(req.tool_name, req.args, req.metadata)
+        decision = await router.route_tool_call_async(
+            req.tool_name, req.args, caller_metadata(identity, req.metadata)
+        )
         return _route_response(decision)
 
     @app.get("/metrics")
-    def metrics() -> Dict[str, Any]:
+    def metrics(identity: Optional[Identity] = Depends(identify)) -> Dict[str, Any]:
         return {
             "gateway": gateway.get_metrics(),
             "tool_proxy": proxy.get_metrics(),
             "router": router.get_metrics(),
+            "policy_cache_entries": policy_engine.cache_size,
         }
 
     return app
