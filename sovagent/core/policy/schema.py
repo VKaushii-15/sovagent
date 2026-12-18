@@ -21,13 +21,18 @@ from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Classification = Literal["PUBLIC", "INTERNAL", "CONFIDENTIAL", "RESTRICTED"]
-PiiType = Literal["CREDIT_CARD", "SSN", "EMAIL", "PHONE", "IP_ADDRESS"]
+PiiType = Literal[
+    "CREDIT_CARD", "AADHAAR", "PAN", "SSN", "EMAIL", "IP_ADDRESS", "PHONE",
+    "PERSON", "LOCATION",  # need the Presidio detector
+]
+DomainSecretCategory = Literal["PROJECT_CODE", "FINANCIAL_DATA", "LEGAL_CLAUSE"]
 Predicate = Literal[
-    "contains_pii",          # content matches one of pii_types
-    "classification_above",  # context.data_classification > min_classification
-    "path_restricted",       # a resource/argument path matches restricted_paths
-    "role_not_allowed",      # context.user_role is in forbidden_roles
-    "tool_restricted",       # tool name matches one of tools (tool calls only)
+    "contains_pii",            # content contains one of pii_types
+    "contains_domain_secret",  # classifier scores a category >= threshold
+    "classification_above",    # context.data_classification > min_classification
+    "path_restricted",         # a resource/argument path matches restricted_paths
+    "role_not_allowed",        # context.user_role is in forbidden_roles
+    "tool_restricted",         # tool name matches one of tools (tool calls only)
 ]
 Action = Literal["block", "sanitize", "local_fallback"]
 ContentType = Literal["prompt", "tool_call"]
@@ -57,6 +62,13 @@ class PolicyRule(BaseModel):
 
     # Predicate parameters
     pii_types: List[PiiType] = Field(default_factory=list)
+    categories: List[DomainSecretCategory] = Field(
+        default_factory=lambda: ["PROJECT_CODE", "FINANCIAL_DATA", "LEGAL_CLAUSE"]
+    )
+    threshold: float = Field(default=0.85, gt=0.0, le=1.0)
+    # Your organisation's confidential project names (contains_domain_secret,
+    # PROJECT_CODE), matched as whole words, case-insensitive.
+    project_names: List[str] = Field(default_factory=list)
     min_classification: Classification = "PUBLIC"
     restricted_paths: List[str] = Field(default_factory=list)
     forbidden_roles: List[str] = Field(default_factory=list)
@@ -70,6 +82,7 @@ class PolicyRule(BaseModel):
     def _check_parameters(self) -> "PolicyRule":
         required = {
             "contains_pii": "pii_types",
+            "contains_domain_secret": "categories",
             "path_restricted": "restricted_paths",
             "role_not_allowed": "forbidden_roles",
             "tool_restricted": "tools",

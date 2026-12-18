@@ -70,7 +70,7 @@ class TestPrompts:
 
     def test_sanitize_masks_and_permits(self):
         verdict = make_engine(SANITIZE_SSN).evaluate(
-            "SSN 123-45-6789 and again 123-45-6789, also 987-65-4321", PolicyContext()
+            "SSN 123-45-6789 and again 123-45-6789, also 234-56-7890", PolicyContext()
         )
         assert verdict.allowed
         assert verdict.verdict_type == VerdictType.SANITIZED
@@ -85,7 +85,7 @@ class TestPrompts:
 
     def test_credit_card_masked_as_card_not_ssn(self):
         rule = {**SANITIZE_SSN, "pii_types": ["SSN", "CREDIT_CARD"]}
-        verdict = make_engine(rule).evaluate("card 4532-1234-5678-9012", PolicyContext())
+        verdict = make_engine(rule).evaluate("card 4532-1234-5678-9014", PolicyContext())
         assert verdict.sanitized_prompt == "card [CREDIT_CARD_1]"
 
     def test_classification_routes_local(self):
@@ -104,7 +104,7 @@ class TestPrompts:
 
     def test_block_beats_sanitize(self):
         verdict = make_engine(SANITIZE_SSN, BLOCK_CARD).evaluate(
-            "SSN 123-45-6789 card 4532-1234-5678-9012", PolicyContext()
+            "SSN 123-45-6789 card 4532-1234-5678-9014", PolicyContext()
         )
         assert not verdict.allowed
         assert verdict.policy_id == "p"
@@ -120,7 +120,7 @@ class TestPrompts:
     def test_role_scoped_rule(self):
         rule = {**BLOCK_CARD, "applicable_roles": ["intern"]}
         engine = make_engine(rule)
-        text = "4532-1234-5678-9012"
+        text = "4532-1234-5678-9014"
         assert not engine.evaluate(text, PolicyContext(user_role="intern")).allowed
         assert engine.evaluate(text, PolicyContext(user_role="admin")).allowed
 
@@ -131,7 +131,7 @@ class TestPrompts:
 
     def test_applies_to_tool_call_only_skips_prompts(self):
         engine = make_engine({**BLOCK_CARD, "applies_to": ["tool_call"]})
-        assert engine.evaluate("4532-1234-5678-9012", PolicyContext(), "prompt").allowed
+        assert engine.evaluate("4532-1234-5678-9014", PolicyContext(), "prompt").allowed
 
 
 class TestToolCalls:
@@ -149,7 +149,7 @@ class TestToolCalls:
 
     def test_pii_in_args_is_blocked(self):
         verdict = make_engine(BLOCK_CARD).evaluate_tool_call(
-            "post", {"text": "4532 1234 5678 9012"}, PolicyContext()
+            "post", {"text": "4532 1234 5678 9014"}, PolicyContext()
         )
         assert not verdict.allowed
 
@@ -190,7 +190,7 @@ class TestToolCalls:
         engine = make_engine(BLOCK_CARD)
         ctx = PolicyContext()
         assert engine.evaluate_tool_call("post", {"t": "hi"}, ctx).allowed
-        assert not engine.evaluate_tool_call("post", {"t": "4532-1234-5678-9012"}, ctx).allowed
+        assert not engine.evaluate_tool_call("post", {"t": "4532-1234-5678-9014"}, ctx).allowed
 
     def test_caller_context_not_mutated(self):
         ctx = PolicyContext(metadata={"k": "v"})
@@ -199,7 +199,7 @@ class TestToolCalls:
 
 
 @pytest.mark.parametrize("value,pii_type", [
-    ("4532-1234-5678-9012", "CREDIT_CARD"),
+    ("4532-1234-5678-9014", "CREDIT_CARD"),
     ("123-45-6789", "SSN"),
     ("someone@example.org", "EMAIL"),
     ("(555) 123-4567", "PHONE"),

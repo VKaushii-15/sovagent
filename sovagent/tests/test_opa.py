@@ -22,7 +22,6 @@ import pytest
 from sovagent.core.policy.policy_engine import (
     OPA_DATA_ROOT,
     OPA_MODULE_ID,
-    PII_PATTERNS,
     PolicyContext,
     PolicyEngine,
     VerdictType,
@@ -91,12 +90,11 @@ MODULE_PATH = f"/v1/policies/{OPA_MODULE_ID}"
 
 
 class TestFakeOpa:
-    def test_load_pushes_policies_patterns_and_revision(self):
+    def test_load_pushes_policies_and_revision(self):
         opa = FakeOpa()
         engine = opa.engine()
         assert engine.load_policy("t", POLICY)
-        assert set(opa.data) == {"policies", "pii_patterns", "revision"}
-        assert opa.data["pii_patterns"] == PII_PATTERNS
+        assert set(opa.data) == {"policies", "revision"}
         assert opa.data["policies"]["t"]["name"] == "t"
         assert opa.data["revision"] == engine._state_revision()
 
@@ -224,7 +222,7 @@ def opa_url():
 PARITY_CASES = [
     ("prompt", "hello world", {}),
     ("prompt", "Email jane@corp.com, SSN 123-45-6789", {}),
-    ("prompt", "card 4532 1234 5678 9012 from 10.1.2.3", {}),
+    ("prompt", "card 4532 1234 5678 9014 from 10.1.2.3", {}),
     ("prompt", "quarterly plan", {"data_classification": "RESTRICTED"}),
     ("prompt", "quarterly plan", {"data_classification": "INTERNAL"}),
     ("prompt", "SSN 123-45-6789", {"data_classification": "CONFIDENTIAL"}),
@@ -261,11 +259,20 @@ def test_opa_matches_builtin_evaluator(opa_url, kind, payload, ctx):
     assert a.sanitized_args == b.sanitized_args
 
 
-def test_opa_uses_same_pii_patterns(opa_url):
-    engine = PolicyEngine(opa_url=opa_url)
+def test_opa_receives_detection_results_not_raw_text(opa_url):
+    sent = []
+
+    class Spy(httpx.Client):
+        def post(self, url, **kw):
+            sent.append(kw.get("json"))
+            return super().post(url, **kw)
+
+    engine = PolicyEngine(opa_url=opa_url, http_client=Spy(timeout=5))
     assert engine.load_policy("t", POLICY)
-    stored = httpx.get(f"{opa_url}/v1/data/{OPA_DATA_ROOT}/pii_patterns").json()["result"]
-    assert stored == PII_PATTERNS
+    v = engine.evaluate("SSN 123-45-6789", PolicyContext())
+    assert v.verdict_type == VerdictType.SANITIZED
+    assert sent[-1]["input"]["detected_types"] == ["SSN"]
+    assert "123-45-6789" not in json.dumps(sent[-1])  # raw text never sent to OPA
 
 
 def test_real_opa_lost_data_is_resynced_not_permitted(opa_url):

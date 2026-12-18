@@ -44,7 +44,7 @@ class TestGateway:
         assert run(LLMGateway(engine).intercept_prompt("SSN 123-45-6789")) == ("sanitized", "SSN [SSN_1]")
 
     def test_block(self, engine):
-        verdict, _ = run(LLMGateway(engine).intercept_prompt("card 4532-1234-5678-9012"))
+        verdict, _ = run(LLMGateway(engine).intercept_prompt("card 4532-1234-5678-9014"))
         assert verdict == "blocked"
 
     def test_replan(self, engine):
@@ -76,7 +76,7 @@ class TestToolProxy:
         assert args == {"to": "hr", "body": "SSN [SSN_1]"}
 
     def test_card_in_args_blocked(self, engine):
-        verdict, _ = run(ToolProxy(engine).intercept_tool_call("post", {"t": "4532-1234-5678-9012"}))
+        verdict, _ = run(ToolProxy(engine).intercept_tool_call("post", {"t": "4532-1234-5678-9014"}))
         assert verdict == "blocked"
 
     def test_clean_args_permitted(self, engine):
@@ -161,7 +161,7 @@ class TestRouteWithFallback:
 
     def test_blocked_is_never_rescued_by_fallback(self, engine):
         d = Router(engine).route_with_fallback(
-            "4532-1234-5678-9012", {}, ExecutionTarget.CLOUD_LLM, cloud_available=False
+            "4532-1234-5678-9014", {}, ExecutionTarget.CLOUD_LLM, cloud_available=False
         )
         assert d.target == ExecutionTarget.BLOCKED
 

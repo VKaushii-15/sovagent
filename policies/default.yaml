@@ -3,10 +3,14 @@
 # Each rule has one predicate. When several rules match, the strictest
 # action wins: block > local_fallback > sanitize.
 #
-# Predicates: contains_pii, classification_above, path_restricted,
-#             role_not_allowed, tool_restricted
+# Predicates: contains_pii, contains_domain_secret, classification_above,
+#             path_restricted, role_not_allowed, tool_restricted
 # Actions:    block, sanitize (contains_pii only), local_fallback
 # applies_to: prompt, tool_call (default: both)
+#
+# This file only needs the built-in regex detector and rule-based classifier, so
+# it works with the light install. Names and places (Presidio) are in
+# policies/extended/ (needs requirements-phase3.txt).
 
 name: default
 version: "1.0"
@@ -16,7 +20,7 @@ rules:
   - id: pii-sanitize
     description: Mask personal identifiers before anything leaves the organisation.
     predicate: contains_pii
-    pii_types: [SSN, CREDIT_CARD, EMAIL, PHONE, IP_ADDRESS]
+    pii_types: [AADHAAR, PAN, SSN, CREDIT_CARD, EMAIL, PHONE, IP_ADDRESS]
     action: sanitize
 
   - id: restricted-data-local
@@ -38,3 +42,12 @@ rules:
     applicable_roles: [analyst]
     tools: ["delete_*", "drop_*", "sudo", "shell_exec"]
     action: block
+
+  - id: domain-secrets-local
+    description: Financial figures, project code names and legal clauses stay on the local model.
+    predicate: contains_domain_secret
+    categories: [PROJECT_CODE, FINANCIAL_DATA, LEGAL_CLAUSE]
+    # List your organisation's confidential project names here, e.g. [Titan, Bluebird].
+    # "Project X" / "Operation X" / "codename X" are caught without listing them.
+    project_names: []
+    action: local_fallback

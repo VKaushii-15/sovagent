@@ -154,15 +154,43 @@ Endpoints: `GET /health` (no key needed), `POST /v1/intercept/prompt`, `POST /v1
 - **OPA**: every answer carries the policy revision; if OPA restarted and lost the policies the
   engine re-uploads them, and blocks if it still can't get a trustworthy answer.
 
-### Phase 3: Adaptive Planner
+### Phase 3: Adaptive Re-Planning (in progress)
+
+**Step 1, sensitive-data detection** (`sovagent/core/sanitizer/`), done:
+
+- `RegexDetector`: structured IDs with checksums: cards (Luhn), Aadhaar (Verhoeff), PAN,
+  SSN, email, IPv4, Indian and US phone numbers. Always available.
+- `PresidioDetector`: names and places (`PERSON`, `LOCATION`) via Presidio + spaCy.
+- `RuleBasedClassifier` (default): domain secrets for the `contains_domain_secret` rule:
+  `FINANCIAL_DATA` (an amount near a financial term), `PROJECT_CODE` ("Project X", "Operation X",
+  or names listed in the rule's `project_names`), `LEGAL_CLAUSE` (contract-language cues).
+  No extra packages.
+- `ZeroShotClassifier` (optional, `SOVAGENT_CLASSIFIER=rules+model`): an extra legal-clause check
+  with `MoritzLaurer/deberta-v3-base-zeroshot-v2.0`. We compared three zero-shot models: they either
+  flagged ordinary text constantly or missed financial figures entirely, and took up to ~8 s per
+  text on CPU, so rules are the default.
+- The engine refuses to load a rule it can't enforce (e.g. `PERSON` with only the regex detector),
+  so rules never silently fail to match.
 
 ```bash
-# Run planner with local model
-python -m sovagent.core.planner --model llama3.1:8b
+# Needs the Phase 3 packages (see "Phase 3+ setup" above)
+SOVAGENT_POLICY_PATH=policies,policies/extended \
+SOVAGENT_DEV_MODE=1 \
+uvicorn sovagent.core.interceptor.app:create_app --factory --port 8000
 
-# Or test sanitization
-python -m sovagent.core.sanitizer.test_pii_detection
+curl http://localhost:8000/health   # shows the detector, entity types and classifier in use
 ```
+
+| Variable | Values |
+|---|---|
+| `SOVAGENT_DETECTOR` | `auto` (default: Presidio if installed, else regex), `presidio`, `regex` |
+| `SOVAGENT_CLASSIFIER` | `rules` (default), `rules+model` (adds the zero-shot legal-clause check), `off` |
+| `SOVAGENT_CLASSIFIER_MODEL` | Zero-shot model for `rules+model`; default `MoritzLaurer/deberta-v3-base-zeroshot-v2.0` |
+
+Opt-in tests for the zero-shot model: `SOVAGENT_RUN_MODEL_TESTS=1 python -m pytest -k RealZeroShot`.
+
+Still to come: reversible masking with a local vault (step 2), the re-planner with local
+(Ollama) and cloud (Groq) models (step 3), LangGraph/MCP integration (step 4).
 
 ### Phase 4: Provenance Ledger
 

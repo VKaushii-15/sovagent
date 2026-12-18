@@ -1,9 +1,10 @@
 # SovAgent generic policy evaluator for Open Policy Agent.
 #
 # This program does not hard-code any rules. The PolicyEngine pushes the
-# validated YAML policies to data.sovagent_config.policies, the PII regexes
-# to data.sovagent_config.pii_patterns, and a fingerprint of both to
-# data.sovagent_config.revision; this file decides which rules match.
+# validated YAML policies to data.sovagent_config.policies and a fingerprint
+# of them to data.sovagent_config.revision; this file decides which rules
+# match. Detection runs in the engine (Python): input.detected_types lists
+# the entity types found and input.domain_secrets the classifier scores.
 # The engine then picks the strictest action and does any sanitization.
 #
 # The decision includes the revision so the engine can tell when OPA has
@@ -51,7 +52,13 @@ role_applies(rule) if input.context.user_role in rule.applicable_roles
 predicate_matches(rule) if {
 	rule.predicate == "contains_pii"
 	some pii_type in rule.pii_types
-	regex.match(data.sovagent_config.pii_patterns[pii_type], input.content)
+	pii_type in input.detected_types
+}
+
+predicate_matches(rule) if {
+	rule.predicate == "contains_domain_secret"
+	some category in rule.categories
+	input.domain_secrets[category] >= rule.threshold
 }
 
 predicate_matches(rule) if {

@@ -1,0 +1,19 @@
+# SovAgent extended policy: people's names and places.
+#
+# Needs the Phase 3 packages (requirements-phase3.txt + the spaCy model) so the
+# Presidio detector is available. The engine refuses to load this file
+# without it, so these rules never silently fail.
+#
+# Load it alongside the default policy:
+#   SOVAGENT_POLICY_PATH=policies,policies/extended
+
+name: names-and-places
+version: "1.0"
+description: Mask people's names and places before anything leaves the organisation.
+
+rules:
+  - id: names-places-sanitize
+    description: Mask names and places before anything leaves the organisation.
+    predicate: contains_pii
+    pii_types: [PERSON, LOCATION]
+    action: sanitize

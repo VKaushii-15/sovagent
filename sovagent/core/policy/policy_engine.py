@@ -3,22 +3,24 @@ Policy Engine for SovAgent.
 
 This module provides the core policy evaluation engine that:
 - Loads and validates policy configurations (Pydantic, see schema.py)
+- Detects sensitive content with pluggable detectors (regex with checksums,
+  or Presidio for names/places) and a domain-secret classifier
 - Evaluates prompts and tool calls (including their arguments) against policies
-- Returns structured verdicts: permitted, sanitized (with the cleaned text),
+- Returns structured verdicts: permitted, sanitized (with the masked text),
   replan (run on the local model) or blocked
 
-Rules can be matched in-process or by an Open Policy Agent server. With OPA,
-the loaded policies are pushed to OPA as data and the generic Rego program in
-rego/sovagent.rego evaluates them, so YAML stays the only place rules are
-written. Either way, when several rules match the strictest action wins:
-block > local_fallback > sanitize.
+Detection always runs in Python. Rule matching runs in Python or in an Open
+Policy Agent server: with OPA, the loaded policies are pushed to OPA as data,
+the detection results are sent as input, and the generic Rego program in
+rego/sovagent.rego decides which rules match. Either way, when several rules
+match the strictest action wins: block > local_fallback > sanitize.
 """
 
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 from urllib.parse import unquote
 import fnmatch
 import hashlib
@@ -35,28 +37,29 @@ from sovagent.core.policy.schema import (
     CLASSIFICATION_LEVELS,
     Policy,
 )
+from sovagent.core.sanitizer.entities import Entity
+from sovagent.core.sanitizer.entity_detector import EntityDetector, RegexDetector
+from sovagent.core.sanitizer.pseudonymizer import MaskingSession
+from sovagent.core.sanitizer.sensitivity_classifier import RuleBasedClassifier, SensitivityClassifier
 
 logger = logging.getLogger(__name__)
-
-# Regexes for the built-in PII detector. Kept RE2-compatible so OPA can use
-# the same patterns. Order matters for sanitization: more specific first.
-PII_PATTERNS: Dict[str, str] = {
-    "CREDIT_CARD": r"\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b",
-    "SSN": r"\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b",
-    "EMAIL": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-    "IP_ADDRESS": r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
-    "PHONE": r"\b\+?1?[-.\s]?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
-}
-_COMPILED_PII = {name: re.compile(p) for name, p in PII_PATTERNS.items()}
 
 # Argument keys whose string values are treated as paths for path_restricted.
 _PATH_KEY_HINTS = ("path", "file", "dir")
 
-# Where the policies and patterns live inside OPA's data tree.
+# Where the policies live inside OPA's data tree.
 OPA_DATA_ROOT = "sovagent_config"
 OPA_DECISION_PATH = "sovagent/policy/decision"
 OPA_MODULE_ID = "sovagent"
 REGO_FILE = Path(__file__).parent / "rego" / "sovagent.rego"
+
+LeafPath = Tuple[Any, ...]
+
+_DEFAULT = object()  # "use the default" marker for constructor arguments
+
+
+class PolicyCapabilityError(ValueError):
+    """A policy needs a detector or classifier this engine doesn't have."""
 
 
 class VerdictType(Enum):
@@ -81,7 +84,9 @@ class PolicyVerdict:
         sanitized_args: Args with sensitive data replaced (if applicable)
         requires_local_fallback: Whether to route to local SLM
         policy_id: ID of the policy that triggered this verdict
-        metadata: Additional context about the evaluation
+        metadata: Additional context about the evaluation (never real values)
+        pseudonym_map: Placeholder -> real value for a sanitized verdict.
+            Sensitive: keep local, never log or return to remote callers.
     """
     allowed: bool
     reason: str
@@ -92,6 +97,7 @@ class PolicyVerdict:
     requires_local_fallback: bool = False
     policy_id: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    pseudonym_map: Dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         """Set verdict_type based on the flags if not explicitly set."""
@@ -135,21 +141,61 @@ class _Match:
     pii_types: List[str] = field(default_factory=list)
 
 
+@dataclass
+class _Analysis:
+    """What detection found in one prompt or tool call."""
+    # Text pieces checked: () is the prompt; ("tool_name",) the tool name;
+    # ("args", ...) a string inside the arguments.
+    entities: Dict[LeafPath, List[Entity]]
+    domain_secrets: Dict[str, float]
+
+    @property
+    def detected_types(self) -> Set[str]:
+        return {e.type for ents in self.entities.values() for e in ents}
+
+
+def _string_leaves(value: Any, path: LeafPath = ()) -> Iterator[Tuple[LeafPath, str]]:
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _string_leaves(v, path + (k,))
+    elif isinstance(value, (list, tuple)):
+        for i, v in enumerate(value):
+            yield from _string_leaves(v, path + (i,))
+
+
+def _replace_leaves(value: Any, replacements: Dict[LeafPath, str], path: LeafPath = ()) -> Any:
+    if path in replacements:
+        return replacements[path]
+    if isinstance(value, dict):
+        return {k: _replace_leaves(v, replacements, path + (k,)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_leaves(v, replacements, path + (i,)) for i, v in enumerate(value)]
+    return value
+
+
 class PolicyEngine:
     """
     Core policy evaluation engine for SovAgent.
 
-    The PolicyEngine is responsible for:
-    1. Loading and validating policy configurations
-    2. Evaluating prompts and tool calls against loaded policies
-    3. Returning structured PolicyVerdict objects, with sanitized content
-       when the verdict is "sanitized"
+    Args:
+        opa_url: URL of an Open Policy Agent server (optional). Every OPA
+            answer carries the revision of the policies OPA holds; if it is
+            stale (e.g. OPA restarted) the engine re-uploads the policies,
+            and the Rego program if needed, then retries once. If OPA still
+            can't give a trustworthy answer the engine fails closed (blocks).
+        cache_ttl: Time-to-live for the verdict cache in seconds
+        opa_timeout_s: Timeout for each OPA request
+        http_client: httpx client to use for OPA (for tests); created if None
+        max_cache_entries: Maximum cached verdicts (least recently used dropped)
+        detector: Entity detector (default: RegexDetector, structured IDs only)
+        classifier: Domain-secret classifier (default: RuleBasedClassifier;
+            pass None for no classifier)
 
-    If opa_url is given, rule matching is done by OPA. Every OPA answer
-    carries the revision of the policies OPA holds; if it doesn't match
-    (e.g. OPA restarted and lost them), the engine re-uploads the policies,
-    and the Rego program if needed, then retries once. If OPA still can't
-    give a trustworthy answer the engine fails closed (blocks).
+    Policies that need something this engine can't detect (e.g. PERSON with
+    the regex detector, or contains_domain_secret without a classifier) are
+    refused at load time, so a rule never silently fails to match.
     """
 
     def __init__(
@@ -159,18 +205,9 @@ class PolicyEngine:
         opa_timeout_s: float = 2.0,
         http_client: Optional[httpx.Client] = None,
         max_cache_entries: int = 10_000,
+        detector: Optional[EntityDetector] = None,
+        classifier: Any = _DEFAULT,
     ):
-        """
-        Initialize the policy engine.
-
-        Args:
-            opa_url: URL of an Open Policy Agent server (optional)
-            cache_ttl: Time-to-live for the verdict cache in seconds
-            opa_timeout_s: Timeout for each OPA request
-            http_client: httpx client to use for OPA (for tests); created if None
-            max_cache_entries: Maximum cached verdicts; least recently used
-                entries are dropped beyond this
-        """
         if max_cache_entries < 1:
             raise ValueError("max_cache_entries must be at least 1")
         self._policies: Dict[str, Dict[str, Any]] = {}
@@ -180,35 +217,65 @@ class PolicyEngine:
         # key -> (verdict, time stored); order = least recently used first
         self._cache: "OrderedDict[str, Tuple[PolicyVerdict, float]]" = OrderedDict()
         self._http: Optional[httpx.Client] = None
+        self.detector: EntityDetector = detector or RegexDetector()
+        self.classifier: Optional[SensitivityClassifier] = (
+            RuleBasedClassifier() if classifier is _DEFAULT else classifier
+        )
 
         if self._opa_url:
             self._http = http_client or httpx.Client(timeout=opa_timeout_s)
 
-        logger.info(f"PolicyEngine initialized (OPA: {self._opa_url})")
+        logger.info(
+            f"PolicyEngine initialized (OPA: {self._opa_url}, detector: {self.detector.name}, "
+            f"classifier: {self.classifier.name if self.classifier else None})"
+        )
 
     @property
     def opa_url(self) -> Optional[str]:
         return self._opa_url
 
+    def capabilities(self) -> Dict[str, Any]:
+        return {
+            "detector": self.detector.name,
+            "entity_types": sorted(self.detector.supported_types),
+            "classifier": self.classifier.name if self.classifier else None,
+        }
+
     # ------------------------------------------------------------------
     # Loading
     # ------------------------------------------------------------------
+
+    def check_capabilities(self, policy: Policy) -> List[str]:
+        """Problems that would stop this engine enforcing the policy (empty if none)."""
+        problems = []
+        for rule in policy.rules:
+            if rule.predicate == "contains_pii":
+                missing = sorted(set(rule.pii_types) - self.detector.supported_types)
+                if missing:
+                    problems.append(
+                        f"rule '{rule.id}' needs entity types {missing}, which the "
+                        f"'{self.detector.name}' detector can't find (use the Presidio detector)"
+                    )
+            if rule.predicate == "contains_domain_secret" and self.classifier is None:
+                problems.append(f"rule '{rule.id}' needs the domain-secret classifier, which is not loaded")
+        return problems
 
     def load_policy(self, policy_id: str, policy_data: Union[Dict[str, Any], Policy]) -> bool:
         """
         Load and validate a policy configuration.
 
-        Args:
-            policy_id: Unique identifier for the policy
-            policy_data: Policy as a dict (validated against the schema) or a Policy
-
-        Returns:
-            True if policy loaded successfully, False otherwise
+        Returns True if loaded, False if invalid, unenforceable by this
+        engine (see check_capabilities), or rejected by OPA.
         """
         try:
             policy = policy_data if isinstance(policy_data, Policy) else Policy.model_validate(policy_data)
         except ValueError as e:
             logger.error(f"Policy {policy_id} is invalid: {e}")
+            return False
+
+        problems = self.check_capabilities(policy)
+        if problems:
+            logger.error(f"Policy {policy_id} can't be enforced: " + "; ".join(problems))
             return False
 
         normalized = policy.model_dump()
@@ -235,12 +302,16 @@ class PolicyEngine:
         Load a YAML policy file, or every policy file in a directory.
 
         Returns the ids of the policies loaded. Raises PolicyLoadError if a
-        file is invalid, or RuntimeError if OPA rejects one.
+        file is invalid, PolicyCapabilityError if this engine can't enforce
+        it, or RuntimeError if OPA rejects it.
         """
         from sovagent.core.policy.loader import load_policies
 
         loaded = []
         for policy_id, policy in load_policies(path).items():
+            problems = self.check_capabilities(policy)
+            if problems:
+                raise PolicyCapabilityError(f"{policy_id}: " + "; ".join(problems))
             if not self.load_policy(policy_id, policy):
                 raise RuntimeError(f"Could not load policy {policy_id}")
             loaded.append(policy_id)
@@ -260,11 +331,11 @@ class PolicyEngine:
         Evaluate content against all loaded policies.
 
         Args:
-            content: The content to evaluate. For tool calls this should
-                include the arguments (the proxy passes a JSON string).
+            content: The prompt, or for tool calls a JSON string of the call
+                (used for detection only if context.metadata has no "args").
             context: The policy evaluation context. For tool calls,
                 context.metadata["tool_name"] and ["args"] are used for
-                tool/path rules and to produce sanitized args.
+                tool/path rules, detection, and to produce sanitized args.
             content_type: "prompt" or "tool_call"
 
         Returns:
@@ -279,9 +350,20 @@ class PolicyEngine:
         args = context.metadata.get("args") if content_type == "tool_call" else None
         paths = self._collect_paths(context, args)
 
+        try:
+            analysis = self._analyze(content, content_type, tool_name, args)
+        except Exception as e:
+            logger.error(f"Detection failed, blocking: {e}")
+            return PolicyVerdict(
+                allowed=False,
+                reason="Sensitive-data detection failed; blocked to be safe",
+                verdict_type=VerdictType.BLOCKED,
+                metadata={"error": str(e)},
+            )
+
         if self._opa_url:
             try:
-                matches = self._match_rules_opa(content, context, content_type, tool_name, paths)
+                matches = self._match_rules_opa(context, content_type, tool_name, paths, analysis)
             except Exception as e:
                 # Fail closed and do not cache: OPA may come back.
                 logger.error(f"OPA evaluation failed, blocking: {e}")
@@ -292,9 +374,9 @@ class PolicyEngine:
                     metadata={"error": str(e)},
                 )
         else:
-            matches = self._match_rules_local(content, context, content_type, tool_name, paths)
+            matches = self._match_rules_local(context, content_type, tool_name, paths, analysis)
 
-        verdict = self._resolve(matches, content, args, content_type)
+        verdict = self._resolve(matches, content, args, content_type, analysis)
         self._cache_verdict(cache_key, verdict)
         return verdict
 
@@ -304,12 +386,51 @@ class PolicyEngine:
         args: Dict[str, Any],
         context: PolicyContext
     ) -> PolicyVerdict:
-        """
-        Evaluate a tool call (name and arguments) against all loaded policies.
-        """
+        """Evaluate a tool call (name and arguments) against all loaded policies."""
         content = json.dumps({"tool": tool_name, "args": args}, sort_keys=True, default=str)
         ctx = replace(context, metadata={**context.metadata, "tool_name": tool_name, "args": args})
         return self.evaluate(content, ctx, content_type="tool_call")
+
+    # ------------------------------------------------------------------
+    # Detection
+    # ------------------------------------------------------------------
+
+    def _rules_for(self, content_type: str) -> List[Dict[str, Any]]:
+        return [r for p in self._policies.values() for r in p["rules"] if content_type in r["applies_to"]]
+
+    def _analyze(
+        self,
+        content: str,
+        content_type: str,
+        tool_name: Optional[str],
+        args: Optional[Dict[str, Any]],
+    ) -> _Analysis:
+        """Run only the detection the loaded rules need."""
+        rules = self._rules_for(content_type)
+        wanted_types = {t for r in rules if r["predicate"] == "contains_pii" for t in r["pii_types"]}
+        secret_rules = [r for r in rules if r["predicate"] == "contains_domain_secret"]
+        wanted_cats = {c for r in secret_rules for c in r["categories"]}
+        project_names = sorted({n for r in secret_rules for n in r.get("project_names", [])})
+
+        if content_type == "tool_call" and isinstance(args, dict):
+            pieces: List[Tuple[LeafPath, str]] = [(("tool_name",), tool_name or "")]
+            pieces += [(("args",) + p, s) for p, s in _string_leaves(args)]
+        else:
+            pieces = [((), content)]
+
+        entities: Dict[LeafPath, List[Entity]] = {}
+        if wanted_types:
+            for path, text in pieces:
+                found = self.detector.detect(text, wanted_types)
+                if found:
+                    entities[path] = found
+
+        secrets: Dict[str, float] = {}
+        if wanted_cats and self.classifier is not None:
+            joined = "\n".join(text for _, text in pieces if text)
+            secrets = self.classifier.classify(joined, sorted(wanted_cats), project_names)
+
+        return _Analysis(entities=entities, domain_secrets=secrets)
 
     # ------------------------------------------------------------------
     # Rule matching
@@ -317,13 +438,14 @@ class PolicyEngine:
 
     def _match_rules_local(
         self,
-        content: str,
         context: PolicyContext,
         content_type: str,
         tool_name: Optional[str],
         paths: List[str],
+        analysis: _Analysis,
     ) -> List[_Match]:
         """Match rules in-process."""
+        detected = analysis.detected_types
         matches = []
         for policy_id, policy in self._policies.items():
             for rule in policy["rules"]:
@@ -332,7 +454,7 @@ class PolicyEngine:
                 roles = rule["applicable_roles"]
                 if roles and context.user_role not in roles:
                     continue
-                if self._rule_matches(rule, content, context, tool_name, paths):
+                if self._rule_matches(rule, context, tool_name, paths, detected, analysis.domain_secrets):
                     matches.append(_Match(
                         policy_id=policy_id,
                         rule_id=rule["id"],
@@ -345,14 +467,17 @@ class PolicyEngine:
     def _rule_matches(
         self,
         rule: Dict[str, Any],
-        content: str,
         context: PolicyContext,
         tool_name: Optional[str],
         paths: List[str],
+        detected: Set[str],
+        secrets: Dict[str, float],
     ) -> bool:
         predicate = rule["predicate"]
         if predicate == "contains_pii":
-            return self._detect_pii(content, rule["pii_types"])
+            return bool(detected & set(rule["pii_types"]))
+        if predicate == "contains_domain_secret":
+            return any(secrets.get(c, 0.0) >= rule["threshold"] for c in rule["categories"])
         if predicate == "classification_above":
             return bool(context.data_classification) and (
                 self._classification_level(context.data_classification)
@@ -368,11 +493,11 @@ class PolicyEngine:
 
     def _match_rules_opa(
         self,
-        content: str,
         context: PolicyContext,
         content_type: str,
         tool_name: Optional[str],
         paths: List[str],
+        analysis: _Analysis,
     ) -> List[_Match]:
         """
         Ask OPA which rules match. Raises on any transport or format error.
@@ -382,10 +507,11 @@ class PolicyEngine:
         """
         payload = {
             "input": {
-                "content": content,
                 "content_type": content_type,
                 "tool_name": tool_name,
                 "paths": paths,
+                "detected_types": sorted(analysis.detected_types),
+                "domain_secrets": analysis.domain_secrets,
                 "context": {
                     "user_id": context.user_id,
                     "user_role": context.user_role,
@@ -435,19 +561,15 @@ class PolicyEngine:
         )
 
     def _state_revision(self) -> str:
-        """Fingerprint of everything pushed to OPA; changes whenever policies change."""
-        state = json.dumps({"policies": self._policies, "pii_patterns": PII_PATTERNS}, sort_keys=True)
+        """Fingerprint of the policies pushed to OPA; changes whenever they change."""
+        state = json.dumps({"policies": self._policies}, sort_keys=True)
         return hashlib.sha256(state.encode()).hexdigest()
 
     def _push_opa_data(self) -> None:
-        """Replace OPA's copy of the policies, patterns and revision in one write."""
+        """Replace OPA's copy of the policies and revision in one write."""
         resp = self._http.put(
             f"{self._opa_url}/v1/data/{OPA_DATA_ROOT}",
-            json={
-                "policies": self._policies,
-                "pii_patterns": PII_PATTERNS,
-                "revision": self._state_revision(),
-            },
+            json={"policies": self._policies, "revision": self._state_revision()},
         )
         resp.raise_for_status()
 
@@ -469,6 +591,7 @@ class PolicyEngine:
         content: str,
         args: Optional[Dict[str, Any]],
         content_type: str,
+        analysis: _Analysis,
     ) -> PolicyVerdict:
         """Pick the strictest action among matched rules and build the verdict."""
         if not matches:
@@ -480,8 +603,12 @@ class PolicyEngine:
             )
 
         top = max(matches, key=lambda m: ACTION_PRIORITY[m.action])
-        matched_ids = [m.rule_id for m in matches]
-        meta: Dict[str, Any] = {"rules_matched": matched_ids}
+        meta: Dict[str, Any] = {
+            "rules_matched": [m.rule_id for m in matches],
+            "detected_types": sorted(analysis.detected_types),
+        }
+        if analysis.domain_secrets:
+            meta["domain_secrets"] = analysis.domain_secrets
 
         if top.action == "block":
             return PolicyVerdict(
@@ -502,19 +629,37 @@ class PolicyEngine:
                 metadata=meta,
             )
 
-        # Sanitize: mask every PII type named by any matched sanitize rule.
-        pii_types = sorted({t for m in matches if m.action == "sanitize" for t in m.pii_types})
-        counts: Dict[str, int] = {}
-        if content_type == "tool_call" and args is not None:
-            sanitized_args, counts = self._sanitize_value(args, pii_types)
-            sanitized_prompt = None
-        else:
-            sanitized_prompt, counts = self._sanitize_text(content, pii_types)
-            sanitized_args = None
+        # Sanitize: mask every entity type named by any matched sanitize rule.
+        mask_types = {t for m in matches if m.action == "sanitize" for t in m.pii_types}
+        session = MaskingSession()
+        sanitized_prompt: Optional[str] = None
+        sanitized_args: Optional[Dict[str, Any]] = None
+        replaced = 0
 
-        if not counts:
-            # A sanitize rule matched but nothing could be masked (e.g. the
-            # match came from the JSON wrapper, not an argument). Fail closed.
+        if content_type == "tool_call" and isinstance(args, dict):
+            name_hits = [e for e in analysis.entities.get(("tool_name",), []) if e.type in mask_types]
+            if name_hits:
+                # A tool name can't be rewritten; fail closed.
+                return PolicyVerdict(
+                    allowed=False,
+                    reason=f"Rule {top.rule_id}: sensitive data in the tool name can't be sanitized",
+                    verdict_type=VerdictType.BLOCKED,
+                    policy_id=top.policy_id,
+                    metadata=meta,
+                )
+            replacements: Dict[LeafPath, str] = {}
+            for path, text in _string_leaves(args):
+                ents = analysis.entities.get(("args",) + path, [])
+                masked, n = session.mask(text, ents, mask_types)
+                if n:
+                    replacements[path] = masked
+                    replaced += n
+            sanitized_args = _replace_leaves(args, replacements)
+        else:
+            sanitized_prompt, replaced = session.mask(content, analysis.entities.get((), []), mask_types)
+
+        if not replaced:
+            # A sanitize rule matched but nothing could be masked. Fail closed.
             return PolicyVerdict(
                 allowed=False,
                 reason=f"Rule {top.rule_id} required sanitization but none could be applied",
@@ -523,67 +668,26 @@ class PolicyEngine:
                 metadata=meta,
             )
 
-        meta["redactions"] = counts
+        meta["redactions"] = session.counts
         return PolicyVerdict(
             allowed=True,
-            reason=f"Sanitized {sum(counts.values())} item(s) per rule {top.rule_id}",
+            reason=f"Sanitized {replaced} item(s) per rule {top.rule_id}",
             verdict_type=VerdictType.SANITIZED,
             requires_sanitization=True,
             sanitized_prompt=sanitized_prompt,
             sanitized_args=sanitized_args,
             policy_id=top.policy_id,
             metadata=meta,
+            pseudonym_map=session.mapping,
         )
-
-    def _sanitize_text(
-        self, text: str, pii_types: List[str], state: Optional[Dict[str, Any]] = None
-    ) -> Tuple[str, Dict[str, int]]:
-        """
-        Replace PII with numbered placeholders such as [SSN_1].
-
-        The same value always gets the same placeholder within one call (or
-        one shared state), so the text stays readable.
-        """
-        state = state if state is not None else {"seen": {}, "counts": {}}
-        for pii_type in PII_PATTERNS:  # fixed order: specific patterns first
-            if pii_type not in pii_types:
-                continue
-
-            def _sub(m: "re.Match[str]", pii_type: str = pii_type) -> str:
-                key = (pii_type, m.group(0))
-                if key not in state["seen"]:
-                    state["counts"][pii_type] = state["counts"].get(pii_type, 0) + 1
-                    state["seen"][key] = f"[{pii_type}_{state['counts'][pii_type]}]"
-                return state["seen"][key]
-
-            text = _COMPILED_PII[pii_type].sub(_sub, text)
-        return text, dict(state["counts"])
-
-    def _sanitize_value(
-        self, value: Any, pii_types: List[str], state: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Any, Dict[str, int]]:
-        """Recursively sanitize every string inside a dict/list structure."""
-        state = state if state is not None else {"seen": {}, "counts": {}}
-        if isinstance(value, str):
-            out, _ = self._sanitize_text(value, pii_types, state)
-        elif isinstance(value, dict):
-            out = {k: self._sanitize_value(v, pii_types, state)[0] for k, v in value.items()}
-        elif isinstance(value, (list, tuple)):
-            out = [self._sanitize_value(v, pii_types, state)[0] for v in value]
-        else:
-            out = value
-        return out, dict(state["counts"])
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
     def _detect_pii(self, content: str, pii_types: List[str]) -> bool:
-        """Detect if content contains any of the given PII types (regex based)."""
-        return any(
-            pii_type in _COMPILED_PII and _COMPILED_PII[pii_type].search(content)
-            for pii_type in pii_types
-        )
+        """True if the detector finds any of the given types in content."""
+        return bool(self.detector.detect(content, pii_types))
 
     def _classification_level(self, classification: str) -> int:
         """Get numeric level for classification (higher = more restricted)."""

@@ -11,7 +11,13 @@ role and minimum data classification come from the key (see auth.py); the
 request body can't override them.
 
 Environment variables:
-    SOVAGENT_POLICY_PATH    Policy YAML file or directory (default: policies)
+    SOVAGENT_POLICY_PATH    Policy YAML file(s) or directory(ies), comma-separated
+                            (default: policies). E.g. policies,policies/extended
+    SOVAGENT_DETECTOR       auto (default: Presidio if installed, else regex),
+                            presidio, or regex
+    SOVAGENT_CLASSIFIER     rules (default), rules+model (adds the zero-shot model
+                            as an extra legal-clause check; slow on CPU), or off
+    SOVAGENT_CLASSIFIER_MODEL  Hugging Face zero-shot model for rules+model
     SOVAGENT_API_KEYS_PATH  API keys file (default: config/api_keys.yaml)
     SOVAGENT_DEV_MODE       Set to 1 to run without a keys file. Requests are
                             then trusted as sent, including user_role: for
@@ -19,6 +25,7 @@ Environment variables:
     SOVAGENT_OPA_URL        Open Policy Agent server URL (optional)
 """
 
+import importlib.util
 import logging
 import os
 from typing import Any, Dict, Optional
@@ -37,6 +44,7 @@ from sovagent.core.interceptor.router import ExecutionTarget, RouteDecision, Rou
 from sovagent.core.interceptor.tool_proxy import ToolProxy, ToolProxyConfig
 from sovagent.core.policy.policy_engine import PolicyEngine
 from sovagent.core.policy.schema import CLASSIFICATION_LEVELS
+from sovagent.core.sanitizer import build_classifier, build_detector
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +81,14 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
 
 
+def _classifier_from_env():
+    mode = os.environ.get("SOVAGENT_CLASSIFIER", "rules").strip().lower()
+    if mode == "rules+model" and importlib.util.find_spec("transformers") is None:
+        logger.warning("SOVAGENT_CLASSIFIER=rules+model but transformers is not installed; using rules only")
+        mode = "rules"
+    return build_classifier(mode, os.environ.get("SOVAGENT_CLASSIFIER_MODEL") or None)
+
+
 def create_app(
     policy_engine: Optional[PolicyEngine] = None,
     policy_path: Optional[str] = None,
@@ -93,15 +109,21 @@ def create_app(
     if policy_engine is None:
         opa_url = opa_url or os.environ.get("SOVAGENT_OPA_URL") or None
         policy_path = policy_path or os.environ.get("SOVAGENT_POLICY_PATH", DEFAULT_POLICY_PATH)
-        policy_engine = PolicyEngine(opa_url=opa_url)
-        if os.path.exists(policy_path):
-            loaded = policy_engine.load_policy_path(policy_path)
-            logger.info(f"Loaded policies {loaded} from {policy_path}")
-        else:
-            logger.warning(
-                f"No policies found at {policy_path}: every request will be permitted. "
-                "Set SOVAGENT_POLICY_PATH."
-            )
+        policy_engine = PolicyEngine(
+            opa_url=opa_url,
+            detector=build_detector(os.environ.get("SOVAGENT_DETECTOR", "auto")),
+            classifier=_classifier_from_env(),
+        )
+        loaded_any = False
+        for path in [p.strip() for p in policy_path.split(",") if p.strip()]:
+            if os.path.exists(path):
+                loaded = policy_engine.load_policy_path(path)
+                logger.info(f"Loaded policies {loaded} from {path}")
+                loaded_any = True
+            else:
+                logger.warning(f"Policy path {path} does not exist")
+        if not loaded_any:
+            logger.warning("No policies loaded: every request will be permitted. Set SOVAGENT_POLICY_PATH.")
 
     if dev_mode is None:
         dev_mode = _env_flag("SOVAGENT_DEV_MODE")
@@ -167,6 +189,7 @@ def create_app(
             "auth": auth_mode,
             "policies": policy_engine.list_policies(),
             "opa_url": policy_engine.opa_url,
+            **policy_engine.capabilities(),
         }
 
     @app.post("/v1/intercept/prompt")
